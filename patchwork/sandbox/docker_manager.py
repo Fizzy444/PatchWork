@@ -29,27 +29,102 @@ class DockerSandboxManager:
         self._docker_available: Optional[bool] = None
 
     def is_available(self) -> bool:
-        """Checks if Docker engine is reachable."""
-        if self._docker_available is not None:
-            return self._docker_available
+        """Checks if Docker engine is reachable dynamically without locking into a negative cache."""
         try:
             import docker
-            client = docker.from_env()
-            client.ping()
-            self._client = client
+            if self._client is None:
+                self._client = docker.from_env()
+            self._client.ping()
+            if not self._docker_available:
+                logger.info("Docker daemon is active and connected.")
             self._docker_available = True
-            logger.info("Docker daemon is active and connected.")
             return True
         except Exception as e:
+            if self._docker_available or self._docker_available is None:
+                logger.warning(f"Docker daemon not reachable ({e}). Will use local runner fallback.")
             self._docker_available = False
-            logger.warning(f"Docker daemon not reachable ({e}). Will use local runner fallback.")
+            self._client = None
             return False
+
+    def _image_has_pytest(self, image: str) -> bool:
+        """Verifies that an image can actually execute pytest before using it."""
+        container = None
+        try:
+            container = self._client.containers.create(
+                image=image,
+                command="python -m pytest --version",
+                auto_remove=False
+            )
+            container.start()
+            wait_result = container.wait(timeout=30)
+            logs = container.logs(stdout=True, stderr=True).decode("utf-8", errors="replace")
+            return wait_result.get("StatusCode", 1) == 0 and "pytest" in logs
+        except Exception as exc:
+            logger.debug(f"Sandbox image '{image}' failed its pytest probe: {exc}")
+            return False
+        finally:
+            if container:
+                try:
+                    container.remove(force=True)
+                except Exception:
+                    pass
+
+    def _ensure_sandbox_image(self, image: str = "patchwork-sandbox:3.11") -> str:
+        """Ensures that a sandbox image with pytest pre-installed is available."""
+        from docker.errors import ImageNotFound
+
+        try:
+            self._client.images.get(image)
+            if self._image_has_pytest(image):
+                return image
+            logger.warning(f"Sandbox image '{image}' is missing pytest; rebuilding it.")
+            try:
+                self._client.images.remove(image, force=True)
+            except Exception as exc:
+                logger.warning(f"Could not remove stale sandbox image '{image}': {exc}")
+        except ImageNotFound:
+            pass
+
+        # Prepare the sandbox image from python:3.11-slim. Never fall back to a
+        # bare image without pytest: that produces misleading "pytest: not found"
+        # failures instead of a clean local-runner fallback.
+        try:
+            logger.info(f"Sandbox image '{image}' not found locally. Preparing base with pytest...")
+            try:
+                self._client.images.get("python:3.11-slim")
+            except ImageNotFound:
+                logger.info("Pulling base image 'python:3.11-slim'...")
+                self._client.images.pull("python:3.11-slim")
+
+            setup_container = self._client.containers.run(
+                image="python:3.11-slim",
+                command="pip install --no-cache-dir pytest pytest-asyncio",
+                detach=True
+            )
+            try:
+                wait_result = setup_container.wait(timeout=180)
+                exit_code = wait_result.get("StatusCode", 1)
+                setup_logs = setup_container.logs(stdout=True, stderr=True).decode("utf-8", errors="replace")
+                if exit_code != 0:
+                    raise RuntimeError(f"pytest installation failed (exit {exit_code}): {setup_logs[-2000:]}")
+                setup_container.commit(repository="patchwork-sandbox", tag="3.11")
+            finally:
+                setup_container.remove(force=True)
+
+            if not self._image_has_pytest(image):
+                raise RuntimeError(f"Sandbox image '{image}' did not pass the pytest availability check.")
+
+            logger.info(f"Successfully prepared sandbox image '{image}'.")
+            return image
+        except Exception as e:
+            logger.error(f"Failed to prepare sandbox image '{image}': {e}")
+            raise RuntimeError(f"Could not prepare Docker sandbox image: {e}") from e
 
     def run_in_container(
         self,
         project_dir: str,
         test_command: str = "pytest -v",
-        image: str = "python:3.11-slim",
+        image: str = "patchwork-sandbox:3.11",
         timeout_seconds: int = settings.SANDBOX_TIMEOUT_SECONDS
     ) -> ContainerExecutionResult:
         """
@@ -60,10 +135,13 @@ class DockerSandboxManager:
             raise RuntimeError("Docker daemon is not available.")
 
         import docker
-        from docker.errors import ContainerError, APIError
+        from docker.errors import ContainerError, APIError, ImageNotFound
 
         container = None
         try:
+            # Ensure base image is available
+            actual_image = self._ensure_sandbox_image(image)
+
             # Prepare volume mount (mount project dir to /workspace inside container)
             abs_project_dir = os.path.abspath(project_dir)
             volumes = {
@@ -75,16 +153,20 @@ class DockerSandboxManager:
             cpu_quota = int(settings.SANDBOX_CPU_LIMIT * 100000)  # CFS quota
             cpu_period = 100000
 
-            logger.info(f"Spinning up ephemeral container ({image}) for project: {abs_project_dir}")
+            logger.info(f"Spinning up ephemeral container ({actual_image}) for project: {abs_project_dir}")
 
-            # Script to run inside container: cd /workspace && pip install pytest -q && test_command
-            cmd = f"sh -c 'cd /workspace && pip install pytest -q > /dev/null 2>&1 && {test_command}'"
+            # Script to run inside container: cd /workspace && pytest
+            cmd = f"sh -c 'cd /workspace && {test_command}'"
+
+            # Set PYTHONPATH so the workspace root is importable
+            environment = {"PYTHONPATH": "/workspace"}
 
             container = self._client.containers.create(
-                image=image,
+                image=actual_image,
                 command=cmd,
                 volumes=volumes,
                 working_dir="/workspace",
+                environment=environment,
                 mem_limit=mem_limit,
                 cpu_quota=cpu_quota,
                 cpu_period=cpu_period,

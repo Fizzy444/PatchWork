@@ -70,7 +70,7 @@ flowchart TD
 ### Component E: The Observability UI (Frontend)
 - Multi-page UI served at `http://localhost:8000/`, styled after GitHub's Primer design language.
 - Public landing page with sign in and one-time administrator registration. The dashboard is behind a login; webhook delivery stays public.
-- Pages: **Overview** (metrics, recent activity, system health), **Jobs** (filterable list), **Job detail** (root cause, unified diff, sandbox attempts), **Guardrails**, and **Settings**.
+- Pages: **Overview** (metrics, recent activity, system health), **Actions** (repository tracker & GitHub Actions workflow runs explorer with one-click on-demand healing), **Jobs** (filterable remediation jobs list), **Job detail** (root cause, unified diff, sandbox attempts), **Guardrails**, and **Settings**.
 - Integration credentials, sandbox limits, and guardrails can be edited in Settings. Values are stored in the database and applied without restarting.
 - Light and dark color modes, GitHub-style diff rendering, and ICO/PNG/SVG favicons.
 - Reads only persisted pipeline jobs and configured system state. Jobs enter through the signed GitHub webhook or the real pipeline.
@@ -103,7 +103,7 @@ pip install -r requirements.txt
 ```bash
 .venv\Scripts\uvicorn patchwork.gateway.app:app --host 0.0.0.0 --port 8000
 ```
-Open **[http://localhost:8000](http://localhost:8000)** for the landing page. The first account is the administrator; later registrations stay closed unless `ALLOW_REGISTRATION=true` is set. Sign in, then use the header navigation for Overview, Jobs, Guardrails, and Settings. The Settings page replaces manual `.env` edits for the GitHub credentials, LLM keys, webhook secret, sandbox limits, and guardrails. Stored secrets stay masked until you confirm your account password.
+Open **[http://localhost:8000](http://localhost:8000)** for the landing page. The first account is the administrator; later registrations stay closed unless `ALLOW_REGISTRATION=true` is set. Sign in, then use the header navigation for Overview, Actions, Jobs, Guardrails, and Settings. The Settings page replaces manual `.env` edits for the GitHub credentials, LLM keys, webhook secret, sandbox limits, and guardrails. Stored secrets stay masked until you confirm your account password.
 
 ---
 

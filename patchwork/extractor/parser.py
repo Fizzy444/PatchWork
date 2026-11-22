@@ -26,6 +26,7 @@ class ExtractedErrorContext(BaseModel):
     test_file: Optional[str] = None
     test_name: Optional[str] = None
     stack_frames: List[CrashLocation] = []
+    all_failed_tests: List[str] = []
 
 
 # Python Traceback Pattern: File "foo.py", line 123, in func
@@ -67,15 +68,81 @@ def extract_stack_trace(raw_log: str) -> Optional[ExtractedErrorContext]:
     """
     cleaned = clean_ci_log(raw_log)
 
-    # 1. Look for pytest failure summary if available
-    test_file: Optional[str] = None
-    test_name: Optional[str] = None
-    summary_match = PYTEST_FAILED_SUMMARY_REGEX.search(cleaned)
-    if summary_match:
-        test_file = summary_match.group("file")
-        test_name = summary_match.group("test")
+    # 1. Collect all summary failed tests
+    summary_map = {}
+    all_failed_tests: List[str] = []
+    for m in PYTEST_FAILED_SUMMARY_REGEX.finditer(cleaned):
+        t_name = m.group("test")
+        t_file = m.group("file")
+        summary_map[t_name] = t_file
+        all_failed_tests.append(f"{t_file}::{t_name}")
+        all_failed_tests.append(t_name)
 
-    # 2. Locate Traceback block or Pytest FAILURES section
+    # 2. Check for Pytest Failure Blocks (e.g. __________________ test_name ___________________)
+    block_pattern = re.compile(r'_{3,}\s*([a-zA-Z0-9_\[\]\-\.:]+)\s*_{3,}\n(.*?)(?=\n_{3,}|\n={3,}|\Z)', re.DOTALL)
+    blocks = block_pattern.findall(cleaned)
+
+    if blocks:
+        candidate_contexts = []
+        for test_id, block_text in blocks:
+            test_id = test_id.strip()
+            frames: List[CrashLocation] = []
+            for match in PY_TRACEBACK_FRAME_REGEX.finditer(block_text):
+                fpath = match.group("file")
+                if _is_third_party_or_std(fpath):
+                    continue
+                frames.append(CrashLocation(
+                    file_path=fpath,
+                    line_number=int(match.group("line")),
+                    is_test_file=_is_test_path(fpath),
+                    context_line=match.group("code")
+                ))
+            if not frames:
+                for match in PYTEST_LOC_REGEX.finditer(block_text):
+                    fpath = match.group("file")
+                    if _is_third_party_or_std(fpath):
+                        continue
+                    frames.append(CrashLocation(
+                        file_path=fpath,
+                        line_number=int(match.group("line")),
+                        is_test_file=_is_test_path(fpath)
+                    ))
+
+            exc_matches = list(EXCEPTION_LINE_REGEX.finditer(block_text))
+            err_type = exc_matches[-1].group("type") if exc_matches else "UnknownError"
+            err_msg = exc_matches[-1].group("msg").strip() if exc_matches else "Failure detected in build output"
+
+            test_file = summary_map.get(test_id)
+            if not test_file:
+                test_frames = [f for f in frames if f.is_test_file]
+                if test_frames:
+                    test_file = test_frames[0].file_path
+
+            app_frames = [f for f in frames if not f.is_test_file]
+            target_frame = app_frames[-1] if app_frames else (frames[-1] if frames else None)
+
+            if target_frame:
+                ctx = ExtractedErrorContext(
+                    raw_stack_trace=block_text.strip(),
+                    isolated_traceback=block_text.strip(),
+                    error_type=err_type,
+                    error_message=err_msg,
+                    failing_file=target_frame.file_path,
+                    failing_line=target_frame.line_number,
+                    test_file=test_file,
+                    test_name=test_id,
+                    stack_frames=frames,
+                    all_failed_tests=all_failed_tests
+                )
+                if app_frames:
+                    # Prioritize the failure block that directly caused application code to crash
+                    return ctx
+                candidate_contexts.append(ctx)
+
+        if candidate_contexts:
+            return candidate_contexts[0]
+
+    # Fallback: global traceback section or generic exception search
     traceback_slice = ""
     tb_start = cleaned.find("Traceback (most recent call last):")
     if tb_start != -1:
@@ -104,7 +171,7 @@ def extract_stack_trace(raw_log: str) -> Optional[ExtractedErrorContext]:
             # If no obvious exception, return None
             return None
 
-    # 3. Find error type and message
+    # Find error type and message
     error_type = "UnknownError"
     error_message = "Failure detected in build output"
     exc_matches = list(EXCEPTION_LINE_REGEX.finditer(traceback_slice))
@@ -113,7 +180,7 @@ def extract_stack_trace(raw_log: str) -> Optional[ExtractedErrorContext]:
         error_type = last_exc.group("type")
         error_message = last_exc.group("msg").strip()
 
-    # 4. Extract all stack frames
+    # Extract all stack frames
     frames: List[CrashLocation] = []
     
     # Check File "...", line 123
@@ -155,19 +222,19 @@ def extract_stack_trace(raw_log: str) -> Optional[ExtractedErrorContext]:
                     context_line=match.group("code")
                 ))
 
-    # 5. Determine the source file that actually contains the bug:
-    # We prefer non-test application files in the repository (e.g. math_service.py over test_math_service.py)
+    # Determine the source file that actually contains the bug:
     target_frame: Optional[CrashLocation] = None
     app_frames = [f for f in frames if not f.is_test_file]
     if app_frames:
-        # The crash in application code is usually the deepest non-test frame
         target_frame = app_frames[-1]
     elif frames:
-        # Fallback to the deepest frame
         target_frame = frames[-1]
     else:
-        # Cannot isolate a frame
         return None
+
+    first_summary = PYTEST_FAILED_SUMMARY_REGEX.search(cleaned)
+    fallback_test_file = first_summary.group("file") if first_summary else None
+    fallback_test_name = first_summary.group("test") if first_summary else None
 
     return ExtractedErrorContext(
         raw_stack_trace=traceback_slice,
@@ -176,7 +243,8 @@ def extract_stack_trace(raw_log: str) -> Optional[ExtractedErrorContext]:
         error_message=error_message,
         failing_file=target_frame.file_path,
         failing_line=target_frame.line_number,
-        test_file=test_file,
-        test_name=test_name,
-        stack_frames=frames
+        test_file=fallback_test_file,
+        test_name=fallback_test_name,
+        stack_frames=frames,
+        all_failed_tests=all_failed_tests
     )

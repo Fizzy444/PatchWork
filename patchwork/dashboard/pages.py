@@ -8,6 +8,7 @@ Overview, Jobs, Job detail, Guardrails, and Settings.
 from __future__ import annotations
 
 import math
+import uuid
 from typing import Dict, List, Optional
 from urllib.parse import urlencode
 
@@ -18,16 +19,25 @@ from patchwork.auth import SESSION_COOKIE, set_reveal, verify_password
 from patchwork.config import settings
 from patchwork.dashboard.templating import render_page, status_meta
 from patchwork.database import (
+    add_tracked_repository,
     cancel_job,
+    create_job_record,
     get_job,
+    get_jobs_by_run_ids,
     get_metrics_summary,
     get_repositories,
     get_status_counts,
+    get_tracked_repository,
     list_jobs,
+    list_tracked_repositories,
+    remove_tracked_repository,
     rerun_job,
 )
+from patchwork.github.client import github_client
 from patchwork.guardrails.flaky import FLAKY_PATTERNS
+from patchwork.guardrails.rules import is_loop_branch
 from patchwork.models import JobStatus
+from patchwork.queue.broker import JobMessage, queue_broker
 from patchwork.settings_store import save_form, settings_view
 from patchwork.settings_store import webhook_url as public_webhook_url
 from patchwork.smee_runner import get_smee_status
@@ -158,6 +168,245 @@ async def overview_page(request: Request):
         status_counts=counts,
         active_jobs=sum(counts.get(status, 0) for status in ACTIVE_STATUS_VALUES),
     )
+
+
+@router.get("/actions", response_class=HTMLResponse)
+async def actions_page(
+    request: Request,
+    repo: Optional[str] = None,
+    status: str = "failed",
+    q: Optional[str] = None,
+    notice: Optional[str] = None,
+    notice_type: str = "info",
+):
+    """Inspect GitHub Actions runs across tracked repositories and trigger on-demand fixes."""
+    tracked_repos = await list_tracked_repositories()
+    if not tracked_repos:
+        # Seed from existing jobs if available
+        existing_repos = await get_repositories()
+        for r_name, _ in existing_repos:
+            await add_tracked_repository(r_name)
+        tracked_repos = await list_tracked_repositories()
+
+    # Determine active repo
+    active_repo = None
+    if repo:
+        matching = next((r for r in tracked_repos if r.repo_name == repo), None)
+        if matching:
+            active_repo = matching.repo_name
+    if not active_repo and tracked_repos:
+        active_repo = tracked_repos[0].repo_name
+
+    # Normalize status filter (failed by default)
+    active_status = status if status in ("failed", "all", "in_progress") else "failed"
+
+    runs = []
+    tabs = []
+    jobs_by_run_id = {}
+
+    if active_repo:
+        tracked_rec = next((r for r in tracked_repos if r.repo_name == active_repo), None)
+        installation_id = tracked_rec.installation_id if tracked_rec else None
+
+        # Fetch all runs to compute counts
+        all_runs = await github_client.fetch_workflow_runs(
+            active_repo, status="all", per_page=40, installation_id=installation_id
+        )
+
+        failed_runs = [
+            r for r in all_runs if r.get("conclusion") in ("failure", "timed_out", "action_required")
+        ]
+        in_progress_runs = [
+            r for r in all_runs if r.get("status") in ("in_progress", "queued", "waiting")
+        ]
+
+        if active_status == "failed":
+            runs = failed_runs
+        elif active_status == "in_progress":
+            runs = in_progress_runs
+        else:
+            runs = all_runs
+
+        # Apply search query if present
+        if q and q.strip():
+            query_term = q.strip().lower()
+            runs = [
+                r for r in runs
+                if query_term in (r.get("name") or "").lower()
+                or query_term in (r.get("head_branch") or "").lower()
+                or query_term in (r.get("head_sha") or "").lower()
+                or query_term in (r.get("commit_message") or "").lower()
+                or query_term in (r.get("actor") or "").lower()
+            ]
+
+        # Map any existing healing jobs
+        run_ids = [r["id"] for r in runs if r.get("id")]
+        jobs_by_run_id = await get_jobs_by_run_ids(run_ids)
+
+        # Build tabs
+        def _tab_url(tab_key: str) -> str:
+            params = {"repo": active_repo, "status": tab_key}
+            if q and q.strip():
+                params["q"] = q.strip()
+            return "/actions?" + urlencode(params)
+
+        tabs = [
+            {
+                "key": "failed",
+                "label": "Failed runs",
+                "count": len(failed_runs),
+                "url": _tab_url("failed"),
+            },
+            {
+                "key": "all",
+                "label": "All runs",
+                "count": len(all_runs),
+                "url": _tab_url("all"),
+            },
+            {
+                "key": "in_progress",
+                "label": "In progress",
+                "count": len(in_progress_runs),
+                "url": _tab_url("in_progress"),
+            },
+        ]
+
+    status_labels = {
+        "failed": "Failed workflow runs",
+        "all": "All workflow runs",
+        "in_progress": "In-progress workflow runs",
+    }
+
+    clear_url = f"/actions?repo={active_repo}&status={active_status}" if active_repo else "/actions"
+
+    return render_page(
+        "actions.html",
+        request,
+        active="actions",
+        tracked_repositories=tracked_repos,
+        active_repo=active_repo,
+        active_status=active_status,
+        active_status_label=status_labels.get(active_status, "Workflow runs"),
+        runs=runs,
+        tabs=tabs,
+        jobs_by_run_id=jobs_by_run_id,
+        search_query=q or "",
+        clear_url=clear_url,
+        notice=notice,
+        notice_type=notice_type,
+    )
+
+
+@router.post("/actions/repositories/add", response_class=RedirectResponse)
+async def add_repository_action(request: Request):
+    """Track a new repository for GitHub Actions inspection."""
+    form = await request.form()
+    repo_name = str(form.get("repo_name") or "").strip()
+
+    # Normalize full GitHub URLs, .git extensions, and whitespace
+    clean_repo = repo_name
+    for prefix in ("https://github.com/", "http://github.com/", "github.com/", "git@github.com:"):
+        if clean_repo.startswith(prefix):
+            clean_repo = clean_repo[len(prefix):]
+    clean_repo = clean_repo.strip().rstrip("/").removesuffix(".git")
+
+    if not clean_repo or "/" not in clean_repo or clean_repo.count("/") != 1:
+        return RedirectResponse(
+            "/actions?notice=Invalid+repository+name.+Please+use+owner/repo+format.&notice_type=danger",
+            status_code=303,
+        )
+
+    parts = clean_repo.split("/")
+    if not parts[0].strip() or not parts[1].strip():
+        return RedirectResponse(
+            "/actions?notice=Invalid+repository+name.+Please+use+owner/repo+format.&notice_type=danger",
+            status_code=303,
+        )
+
+    clean_repo = f"{parts[0].strip()}/{parts[1].strip()}"
+    await add_tracked_repository(clean_repo)
+    return RedirectResponse(
+        f"/actions?repo={clean_repo}&notice=Repository+{clean_repo}+tracked+successfully.&notice_type=info",
+        status_code=303,
+    )
+
+
+@router.post("/actions/repositories/sync", response_class=RedirectResponse)
+async def sync_repositories_action(request: Request):
+    """Auto-sync all repositories accessible via the GitHub App or Token."""
+    available = await github_client.list_available_repositories()
+    for r in available:
+        await add_tracked_repository(
+            repo_name=r["full_name"],
+            installation_id=r.get("installation_id"),
+            default_branch=r.get("default_branch", "main"),
+        )
+
+    first_repo = available[0]["full_name"] if available else None
+    redirect_url = (
+        f"/actions?repo={first_repo}&notice=Synced+{len(available)}+accessible+repositories.&notice_type=info"
+        if first_repo
+        else "/actions?notice=No+accessible+repositories+found.&notice_type=danger"
+    )
+    return RedirectResponse(redirect_url, status_code=303)
+
+
+@router.post("/actions/repositories/remove", response_class=RedirectResponse)
+async def remove_repository_action(request: Request):
+    """Untrack a repository from the Actions explorer."""
+    form = await request.form()
+    repo_name = str(form.get("repo_name") or "").strip()
+    if repo_name:
+        await remove_tracked_repository(repo_name)
+    return RedirectResponse("/actions?notice=Repository+untracked.&notice_type=info", status_code=303)
+
+
+@router.post("/actions/runs/{run_id}/heal", response_class=RedirectResponse)
+async def trigger_run_healing_action(request: Request, run_id: int):
+    """Trigger autonomous remediation on a failed GitHub Actions run."""
+    form = await request.form()
+    repo_name = str(form.get("repo_name") or "").strip()
+    branch_name = str(form.get("branch_name") or "main").strip()
+    commit_sha = str(form.get("commit_sha") or "HEAD").strip()
+    workflow_name = str(form.get("workflow_name") or "CI").strip()
+
+    if not repo_name:
+        return RedirectResponse("/actions?notice=Missing+repository+name.&notice_type=danger", status_code=303)
+
+    # Enforce infinite loop guardrail
+    if is_loop_branch(branch_name):
+        return RedirectResponse(
+            f"/actions?repo={repo_name}&notice=Cannot+remediate+AI-fix+branch+{branch_name}+to+prevent+loops.&notice_type=danger",
+            status_code=303,
+        )
+
+    tracked = await get_tracked_repository(repo_name)
+    installation_id = tracked.installation_id if tracked else None
+
+    job_id = f"job-{uuid.uuid4().hex[:12]}"
+    await create_job_record(
+        job_id=job_id,
+        repo_name=repo_name,
+        branch_name=branch_name,
+        commit_sha=commit_sha,
+        workflow_name=workflow_name,
+        run_id=run_id,
+        installation_id=installation_id,
+    )
+
+    extra_data = {"installation_id": installation_id} if installation_id else {}
+    job_message = JobMessage(
+        job_id=job_id,
+        repo_name=repo_name,
+        branch_name=branch_name,
+        commit_sha=commit_sha,
+        workflow_name=workflow_name,
+        run_id=run_id,
+        extra=extra_data,
+    )
+    await queue_broker.enqueue(job_message)
+
+    return RedirectResponse(f"/jobs/{job_id}", status_code=303)
 
 
 @router.get("/jobs", response_class=HTMLResponse)

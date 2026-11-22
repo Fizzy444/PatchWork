@@ -47,7 +47,7 @@ async def anonymous_client():
 
 @pytest.mark.asyncio
 async def test_dashboard_pages_render(client):
-    for path in ("/overview", "/jobs", "/guardrails", "/settings", "/guide"):
+    for path in ("/overview", "/actions", "/jobs", "/guardrails", "/settings", "/guide"):
         response = await client.get(path)
         assert response.status_code == 200
         assert "Patchwork" in response.text

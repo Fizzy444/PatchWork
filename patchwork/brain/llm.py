@@ -63,7 +63,7 @@ class LLMClient:
         }
 
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with httpx.AsyncClient(timeout=60.0) as client:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
                 resp = await client.post(url, json=payload)
                 if resp.status_code != 200 and model != "gemini-2.5-flash":

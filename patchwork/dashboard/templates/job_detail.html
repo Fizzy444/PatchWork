@@ -184,13 +184,13 @@
     <section class="Box" aria-labelledby="attempts-heading">
       <div class="Box-header">
         <h2 id="attempts-heading">Sandbox attempts</h2>
-        <span class="text-muted text-small">{{ job.attempts|length }} recorded</span>
+        <span class="text-muted text-small" id="attempts-count-label">{{ job.attempts|length }} recorded</span>
+        <button type="button" class="btn btn-sm" id="attempts-toggle-btn" aria-controls="attempts-list">Expand all</button>
       </div>
 
-      {% if job.attempts %}
-      <div class="Box-body attempts-body">
+      <div class="Box-body attempts-body" id="attempts-list"{% if not job.attempts %} style="display: none;"{% endif %}>
         {% for attempt in job.attempts %}
-        <details class="attempt"{% if loop.last %} open{% endif %}>
+        <details class="attempt"{% if loop.last %} open{% endif %} data-attempt-number="{{ attempt.attempt_number }}">
           <summary>
             <span class="State State--{{ 'open' if attempt.passed else 'closed' }}">
               {{ octicon("check-circle-fill" if attempt.passed else "x-circle-fill", 12) }}
@@ -218,13 +218,12 @@
         </details>
         {% endfor %}
       </div>
-      {% else %}
-      <div class="blankslate blankslate--compact">
+
+      <div class="blankslate blankslate--compact" id="attempts-empty"{% if job.attempts %} style="display: none;"{% endif %}>
         {{ octicon("server", 20) }}
         <h2>No sandbox attempts</h2>
         <p>Verification starts after the model produces an initial patch.</p>
       </div>
-      {% endif %}
     </section>
   </div>
 
@@ -267,7 +266,7 @@
           </li>
           <li>
             <span>Attempts</span>
-            <strong>{{ job.attempts_count }} / {{ settings.MAX_RETRY_ATTEMPTS }}</strong>
+            <strong data-sidebar-attempts>{{ job.attempts_count }} / {{ settings.MAX_RETRY_ATTEMPTS }}</strong>
           </li>
           <li>
             <span>Duration</span>

@@ -30,11 +30,20 @@ def extract_diff_from_llm_response(response_text: str) -> str:
                 return match.strip()
         return matches[0].strip()
 
+    # Handle unclosed code fence: e.g. ```diff\n--- a/... without closing ```
+    unclosed_match = re.search(r"```(?:diff)?\s*\n(.*)", response_text, re.DOTALL | re.IGNORECASE)
+    if unclosed_match and ("--- " in unclosed_match.group(1) or "@@" in unclosed_match.group(1)):
+        candidate = unclosed_match.group(1).strip()
+        candidate = re.sub(r"```\s*$", "", candidate).strip()
+        return candidate
+
     # If no markdown block found, check if the raw text contains diff markers
     if "--- " in response_text and "+++ " in response_text:
         # Cut from first '---' line
         idx = response_text.find("--- ")
-        return response_text[idx:].strip()
+        candidate = response_text[idx:].strip()
+        candidate = re.sub(r"```\s*$", "", candidate).strip()
+        return candidate
 
     return response_text.strip()
 

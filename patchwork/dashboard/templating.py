@@ -93,10 +93,16 @@ def status_meta(status: str) -> Dict[str, str]:
     )
 
 
-def relative_time(value: Optional[datetime]) -> str:
+def relative_time(value: Optional[datetime | str]) -> str:
     """Render a compact, GitHub-style relative timestamp."""
     if not value:
         return "—"
+
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except Exception:
+            return value
 
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)

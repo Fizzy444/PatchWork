@@ -19,6 +19,7 @@ from patchwork.models import (
     JobResponse,
     PatchAttemptSchema,
     JobEventSchema,
+    TrackedRepositoryRecord,
 )
 
 
@@ -76,6 +77,12 @@ async def create_job_record(
         )
         existing = result.scalar_one_or_none()
         if existing:
+            await session.execute(
+                delete(PatchAttemptRecord).where(PatchAttemptRecord.job_id == job_id)
+            )
+            await session.execute(
+                delete(JobEventRecord).where(JobEventRecord.job_id == job_id)
+            )
             existing.status = JobStatus.QUEUED.value
             existing.repo_name = repo_name
             existing.branch_name = branch_name
@@ -192,6 +199,20 @@ async def update_job_status(
     return job
 
 
+async def clear_patch_attempts(job_id: str) -> None:
+    """Clear all patch attempt records for a job and broadcast to UI clients."""
+    async with async_session() as session:
+        await session.execute(
+            delete(PatchAttemptRecord).where(PatchAttemptRecord.job_id == job_id)
+        )
+        await session.commit()
+
+    await event_broadcaster.broadcast(
+        "patch_attempts_cleared",
+        {"job_id": job_id}
+    )
+
+
 async def record_patch_attempt(
     job_id: str,
     attempt_number: int,
@@ -201,16 +222,25 @@ async def record_patch_attempt(
 ) -> PatchAttemptRecord:
     """Record a test execution attempt in the sandbox loop."""
     async with async_session() as session:
-        attempt = PatchAttemptRecord(
-            id=f"{job_id}-attempt-{attempt_number}",
-            job_id=job_id,
-            attempt_number=attempt_number,
-            patch_diff=patch_diff,
-            test_output=test_output,
-            passed=passed,
-            created_at=datetime.utcnow()
-        )
-        session.add(attempt)
+        attempt_id = f"{job_id}-attempt-{attempt_number}"
+        existing = await session.get(PatchAttemptRecord, attempt_id)
+        if existing:
+            existing.patch_diff = patch_diff
+            existing.test_output = test_output
+            existing.passed = passed
+            existing.created_at = datetime.utcnow()
+            attempt = existing
+        else:
+            attempt = PatchAttemptRecord(
+                id=attempt_id,
+                job_id=job_id,
+                attempt_number=attempt_number,
+                patch_diff=patch_diff,
+                test_output=test_output,
+                passed=passed,
+                created_at=datetime.utcnow()
+            )
+            session.add(attempt)
 
         # Update attempt count on parent job
         result = await session.execute(
@@ -387,13 +417,13 @@ async def rerun_job(job_id: str) -> Optional[HealingJobRecord]:
 
         # Clear prior patch attempts and events so execution logs reflect fresh run
         await session.execute(
-            delete(PatchAttemptRecord).where(PatchAttemptRecord.job_id == job_id)
-        )
-        await session.execute(
             delete(JobEventRecord).where(JobEventRecord.job_id == job_id)
         )
         await session.commit()
         await session.refresh(job)
+
+    # Broadcast clearing of patch attempts to connected UI clients
+    await clear_patch_attempts(job_id)
 
     # Initial event for re-run
     await record_job_event(
@@ -622,3 +652,107 @@ async def get_repositories() -> List[Tuple[str, int]]:
             .order_by(desc(func.count(HealingJobRecord.id)))
         )
         return [(repo_name, count) for repo_name, count in result.all()]
+
+
+async def add_tracked_repository(
+    repo_name: str,
+    installation_id: Optional[int] = None,
+    default_branch: str = "main"
+) -> TrackedRepositoryRecord:
+    """Add a repository to tracked repositories or re-activate if exists."""
+    clean_name = repo_name.strip()
+    async with async_session() as session:
+        result = await session.execute(
+            select(TrackedRepositoryRecord).where(TrackedRepositoryRecord.repo_name == clean_name)
+        )
+        existing = result.scalar_one_or_none()
+        if existing:
+            existing.is_active = True
+            if installation_id:
+                existing.installation_id = installation_id
+            if default_branch:
+                existing.default_branch = default_branch
+            existing.updated_at = datetime.utcnow()
+            await session.commit()
+            await session.refresh(existing)
+            return existing
+
+        repo = TrackedRepositoryRecord(
+            repo_name=clean_name,
+            installation_id=installation_id,
+            default_branch=default_branch,
+            is_active=True,
+            created_at=datetime.utcnow(),
+            updated_at=datetime.utcnow()
+        )
+        session.add(repo)
+        await session.commit()
+        await session.refresh(repo)
+        return repo
+
+
+async def list_tracked_repositories(active_only: bool = True) -> List[TrackedRepositoryRecord]:
+    """List all tracked repositories, sorted by name."""
+    async with async_session() as session:
+        query = select(TrackedRepositoryRecord)
+        if active_only:
+            query = query.where(TrackedRepositoryRecord.is_active.is_(True))
+        query = query.order_by(TrackedRepositoryRecord.repo_name.asc())
+        result = await session.execute(query)
+        return list(result.scalars().all())
+
+
+async def remove_tracked_repository(repo_name: str) -> bool:
+    """Remove a repository from tracking."""
+    clean_name = repo_name.strip()
+    async with async_session() as session:
+        result = await session.execute(
+            delete(TrackedRepositoryRecord).where(TrackedRepositoryRecord.repo_name == clean_name)
+        )
+        await session.commit()
+        return (result.rowcount or 0) > 0
+
+
+async def get_tracked_repository(repo_name: str) -> Optional[TrackedRepositoryRecord]:
+    """Retrieve a single tracked repository record by name."""
+    clean_name = repo_name.strip()
+    async with async_session() as session:
+        result = await session.execute(
+            select(TrackedRepositoryRecord).where(TrackedRepositoryRecord.repo_name == clean_name)
+        )
+        return result.scalar_one_or_none()
+
+
+async def get_job_by_run_id(run_id: int) -> Optional[JobResponse]:
+    """Find the latest healing job matching a GitHub Actions run ID."""
+    async with async_session() as session:
+        result = await session.execute(
+            select(HealingJobRecord)
+            .where(HealingJobRecord.run_id == run_id)
+            .order_by(desc(HealingJobRecord.created_at))
+            .limit(1)
+        )
+        record = result.scalar_one_or_none()
+        if not record:
+            return None
+        return await get_job(record.id)
+
+
+async def get_jobs_by_run_ids(run_ids: List[int]) -> Dict[int, JobResponse]:
+    """Batch-fetch jobs for multiple run IDs, returning a mapping of run_id -> JobResponse."""
+    if not run_ids:
+        return {}
+    async with async_session() as session:
+        result = await session.execute(
+            select(HealingJobRecord)
+            .where(HealingJobRecord.run_id.in_(run_ids))
+            .order_by(desc(HealingJobRecord.created_at))
+        )
+        records = result.scalars().all()
+        mapping: Dict[int, JobResponse] = {}
+        for rec in records:
+            if rec.run_id not in mapping:
+                # We can construct JobResponse directly or via _record_to_response
+                mapping[rec.run_id] = _record_to_response(rec, [], [])
+        return mapping
+

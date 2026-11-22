@@ -3,10 +3,11 @@ Sandboxed Verification & The 3-Strike Self-Correction Loop.
 """
 
 import os
+import re
 import shutil
 import tempfile
 import logging
-from typing import Optional, List, Dict
+from typing import Optional, List, Dict, Tuple
 from pydantic import BaseModel
 
 from patchwork.config import settings
@@ -16,7 +17,7 @@ from patchwork.brain.prompts import build_reflection_prompt
 from patchwork.brain.llm import llm_client
 from patchwork.sandbox.docker_manager import DockerSandboxManager
 from patchwork.sandbox.local_runner import run_local_test
-from patchwork.database import record_patch_attempt, record_job_event
+from patchwork.database import record_patch_attempt, record_job_event, clear_patch_attempts
 
 logger = logging.getLogger("patchwork.sandbox.verifier")
 
@@ -35,6 +36,60 @@ class SandboxVerifier:
     def __init__(self):
         self.docker_manager = DockerSandboxManager()
 
+    async def _run_command(self, project_dir: str, command: str) -> Tuple[bool, str]:
+        if settings.USE_DOCKER_SANDBOX and self.docker_manager.is_available():
+            try:
+                exec_res = self.docker_manager.run_in_container(
+                    project_dir=project_dir,
+                    test_command=command
+                )
+            except Exception as exc:
+                logger.warning(f"Docker sandbox execution failed: {exc}. Falling back to local runner.")
+            else:
+                if exec_res.error and not exec_res.timed_out:
+                    logger.warning(f"Docker sandbox error: {exec_res.error}. Falling back to local runner.")
+                else:
+                    return exec_res.success, (exec_res.output or exec_res.error or "")
+
+        exec_res = await run_local_test(
+            project_dir=project_dir,
+            test_command=command
+        )
+        return exec_res.success, (exec_res.output or exec_res.error or "")
+
+    @staticmethod
+    def _extract_failed_tests(output: str) -> List[str]:
+        failed = set()
+        # Progress format: path/to/file.py::test_name FAILED
+        for m in re.finditer(r'([a-zA-Z0-9_\-./\\]+\.py::[^\s]+)\s+FAILED', output):
+            t_id = m.group(1).replace("\\", "/")
+            failed.add(t_id)
+            if "::" in t_id:
+                failed.add(t_id.split("::")[-1])
+        # Summary format: FAILED path/to/file.py::test_name
+        for m in re.finditer(r'FAILED\s+([a-zA-Z0-9_\-./\\]+\.py::[^\s\-]+)', output):
+            t_id = m.group(1).replace("\\", "/")
+            failed.add(t_id)
+            if "::" in t_id:
+                failed.add(t_id.split("::")[-1])
+        return list(failed)
+
+    @staticmethod
+    def _looks_like_patch(text: str) -> bool:
+        """Guards against an LLM reflection that returns prose instead of a diff."""
+        if not text:
+            return False
+        if "@@" in text:
+            return True
+        lines = text.splitlines()
+        has_header = "--- " in text and "+++ " in text
+        has_change = any(
+            (line.startswith("+") and not line.startswith("+++")) or
+            (line.startswith("-") and not line.startswith("---"))
+            for line in lines
+        )
+        return has_header and has_change
+
     async def verify_and_heal(
         self,
         job_id: str,
@@ -43,14 +98,15 @@ class SandboxVerifier:
         target_file: str,
         code_context: str,
         test_command: str = "pytest -v",
-        max_attempts: int = settings.MAX_RETRY_ATTEMPTS
+        max_attempts: int = settings.MAX_RETRY_ATTEMPTS,
+        pre_existing_failures: Optional[List[str]] = None
     ) -> VerificationResult:
         """
         Coordinates the 3-strike self-correction loop.
         Applies fix in an ephemeral sandbox, executes tests, and feeds errors
         back to LLM if tests fail.
         """
-        current_diff = initial_diff
+        current_diff = extract_diff_from_llm_response(initial_diff)
         current_target_file = target_file
         last_test_output = ""
 
@@ -58,15 +114,21 @@ class SandboxVerifier:
         temp_sandbox_dir = tempfile.mkdtemp(prefix="patchwork_sandbox_")
 
         try:
+            # 0. Ensure fresh patch attempts slate for this job
+            await clear_patch_attempts(job_id)
+
             # 1. Populate initial sandbox workspace with repository files
             self._write_repo_files(temp_sandbox_dir, repo_files)
 
+            use_docker = settings.USE_DOCKER_SANDBOX and self.docker_manager.is_available()
+            runner_tag = "Docker Sandbox" if use_docker else "Local Runner"
+
             for attempt in range(1, max_attempts + 1):
-                logger.info(f"[{job_id}] Starting Sandbox Verification - Attempt {attempt}/{max_attempts}")
+                logger.info(f"[{job_id}] Starting Sandbox Verification - Attempt {attempt}/{max_attempts} ({runner_tag})")
                 await record_job_event(
                     job_id=job_id,
                     stage="verifying",
-                    message=f"Sandbox Attempt {attempt}/{max_attempts}: Validating guardrails and applying patch to {current_target_file}...",
+                    message=f"Sandbox Attempt {attempt}/{max_attempts} ({runner_tag}): Validating guardrails and applying patch to {current_target_file}...",
                     level="info"
                 )
 
@@ -122,20 +184,27 @@ class SandboxVerifier:
                         f.write(patch_res.patched_code)
 
                     # 4. Run tests inside isolated container or local runner
-                    if settings.USE_DOCKER_SANDBOX and self.docker_manager.is_available():
-                        exec_res = self.docker_manager.run_in_container(
-                            project_dir=temp_sandbox_dir,
-                            test_command=test_command
-                        )
-                        tests_passed = exec_res.success
-                        last_test_output = exec_res.output or exec_res.error or ""
-                    else:
-                        exec_res = await run_local_test(
-                            project_dir=temp_sandbox_dir,
-                            test_command=test_command
-                        )
-                        tests_passed = exec_res.success
-                        last_test_output = exec_res.output or exec_res.error or ""
+                    tests_passed, last_test_output = await self._run_command(temp_sandbox_dir, test_command)
+
+                    # If targeted test passed, perform regression check against full test suite
+                    if tests_passed and test_command.strip() != "pytest -v":
+                        full_passed, full_output = await self._run_command(temp_sandbox_dir, "pytest -v")
+                        if full_passed:
+                            last_test_output = full_output
+                        elif pre_existing_failures:
+                            suite_failures = self._extract_failed_tests(full_output)
+                            pre_existing_set = set(pre_existing_failures)
+                            new_regressions = [
+                                f for f in suite_failures
+                                if f not in pre_existing_set and ("::" not in f or f.split("::")[-1] not in pre_existing_set)
+                            ]
+                            if not new_regressions:
+                                logger.info(f"[{job_id}] Target test passed and all remaining failures are pre-existing in repo.")
+                                tests_passed = True
+                            else:
+                                logger.warning(f"[{job_id}] Patch introduced new regression(s): {new_regressions}")
+                                tests_passed = False
+                                last_test_output = f"Regressions detected in test suite:\n" + "\n".join(new_regressions) + f"\n\n{full_output}"
 
                 # 5. Record attempt outcome in database
                 await record_patch_attempt(
@@ -152,7 +221,7 @@ class SandboxVerifier:
                     await record_job_event(
                         job_id=job_id,
                         stage="verifying",
-                        message=f"Sandbox Attempt {attempt}/{max_attempts}: ALL TESTS PASSED! Fix verified.",
+                        message=f"Sandbox Attempt {attempt}/{max_attempts} ({runner_tag}): ALL TESTS PASSED! Fix verified.",
                         level="success"
                     )
                     return VerificationResult(
@@ -169,7 +238,7 @@ class SandboxVerifier:
                     await record_job_event(
                         job_id=job_id,
                         stage="verifying",
-                        message=f"Sandbox Attempt {attempt}/{max_attempts}: Tests failed. Feeding test feedback to AI for reflection...",
+                        message=f"Sandbox Attempt {attempt}/{max_attempts} ({runner_tag}): Tests failed. Feeding test feedback to AI for reflection...",
                         level="warning"
                     )
                     reflection_prompt = build_reflection_prompt(
@@ -179,7 +248,17 @@ class SandboxVerifier:
                         attempt_number=attempt + 1
                     )
                     diag_res = await llm_client.generate_fix(reflection_prompt)
-                    current_diff = diag_res.patch_diff
+                    candidate_diff = extract_diff_from_llm_response(diag_res.patch_diff or "")
+                    if self._looks_like_patch(candidate_diff):
+                        current_diff = candidate_diff
+                    else:
+                        logger.warning(f"[{job_id}] Reflection did not return a usable diff; retrying with the previous patch.")
+                        await record_job_event(
+                            job_id=job_id,
+                            stage="verifying",
+                            message=f"Sandbox Attempt {attempt}/{max_attempts} ({runner_tag}): AI reflection returned no usable patch; retrying the previous patch.",
+                            level="warning"
+                        )
                     # Reset sandbox file back to original before next attempt
                     with open(file_disk_path, "w", encoding="utf-8") as f:
                         f.write(orig_content)
@@ -189,7 +268,7 @@ class SandboxVerifier:
             await record_job_event(
                 job_id=job_id,
                 stage="verifying",
-                message=f"Sandbox verification failed after {max_attempts} attempts.",
+                message=f"Sandbox verification ({runner_tag}) failed after {max_attempts} attempts.",
                 level="error"
             )
             return VerificationResult(

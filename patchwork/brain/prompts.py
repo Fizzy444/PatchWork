@@ -79,5 +79,6 @@ def build_reflection_prompt(
 
 Please reflect on why the previous patch failed the test suite.
 Generate a revised, correct unified diff patch that addresses the failure while remaining surgical (< 30 lines).
+CRITICAL: You MUST include a ```diff block containing the corrected unified diff patch. Do not output only explanatory text without a patch.
 Output your revised patch in a ```diff code block.
 """

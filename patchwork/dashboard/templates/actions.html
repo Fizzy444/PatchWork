@@ -1,0 +1,272 @@
+{% extends "base.html" %}
+{% from "_macros.html" import octicon, status_badge, status_icon with context %}
+
+{% block title %}Actions · Patchwork{% endblock %}
+
+{% block content %}
+<div class="page-heading">
+  <div>
+    <h1>GitHub Actions</h1>
+    <p>Browse CI workflow runs across connected repositories and trigger on-demand autonomous remediation on failed builds.</p>
+  </div>
+  <div class="page-actions">
+    <!-- Track repository Popover -->
+    <details class="details-reset position-relative d-inline-block" id="track-repo-details">
+      <summary class="btn btn-sm btn-primary">
+        {{ octicon("repo", 14) }} Track repository {{ octicon("triangle-down", 10) }}
+      </summary>
+      <div class="Popover">
+        <div class="Popover-message Popover-message--bottom-right">
+          <div class="Popover-header">
+            <span class="d-flex flex-items-center" style="gap: 6px;">
+              {{ octicon("repo", 14) }} Track repository
+            </span>
+            <button type="button" class="btn-octicon" onclick="document.getElementById('track-repo-details').removeAttribute('open')" aria-label="Close">
+              {{ octicon("x", 14) }}
+            </button>
+          </div>
+          <form method="post" action="/actions/repositories/add">
+            <div class="Popover-body">
+              <label class="form-label" for="track-repo-input" style="font-size: 12px; margin-bottom: 6px;">Repository name or URL</label>
+              <input id="track-repo-input" class="form-control form-control-sm mb-2" type="text" name="repo_name"
+                     placeholder="owner/repo or https://github.com/..." required autocomplete="off" style="width: 100%;">
+              <p class="form-caption text-small text-muted mb-0" style="font-size: 11px;">
+                Enter an <code>owner/repo</code> identifier or paste any GitHub URL.
+              </p>
+            </div>
+            <div class="Popover-footer">
+              <button type="button" class="btn btn-sm" onclick="document.getElementById('track-repo-details').removeAttribute('open')">Cancel</button>
+              <button class="btn btn-sm btn-primary" type="submit">Track</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </details>
+
+    <form method="post" action="/actions/repositories/sync" class="d-inline">
+      <button class="btn btn-sm" type="submit" title="Discover and track all repositories accessible via your GitHub App or Token">
+        {{ octicon("sync", 14) }} Sync repositories
+      </button>
+    </form>
+    <a class="btn btn-sm" href="{{ request.url }}">
+      {{ octicon("sync", 14) }} Refresh
+    </a>
+  </div>
+</div>
+
+{% if notice %}
+<div class="flash flash--{{ notice_type or 'info' }} mb-3">
+  {{ notice }}
+</div>
+{% endif %}
+
+{% if not tracked_repositories %}
+<div class="Box">
+  <div class="blankslate p-5 text-center">
+    <div class="mb-3 text-muted">
+      {{ octicon("repo", 32) }}
+    </div>
+    <h2 class="mb-1">No repositories tracked yet</h2>
+    <p class="text-muted text-small mb-3">Sync all repositories accessible to your GitHub credentials or track an <code>owner/repo</code> to inspect CI workflow runs.</p>
+    <div class="d-flex flex-items-center flex-justify-center" style="gap: 8px; flex-wrap: wrap;">
+      <button class="btn btn-primary" type="button" onclick="var d = document.getElementById('track-repo-details'); d.setAttribute('open', ''); d.scrollIntoView({behavior: 'smooth'}); var i = document.getElementById('track-repo-input'); if (i) i.focus();">
+        {{ octicon("repo", 16) }} Track repository
+      </button>
+      <form method="post" action="/actions/repositories/sync" class="d-inline">
+        <button class="btn" type="submit">
+          {{ octicon("sync", 16) }} Sync accessible repositories
+        </button>
+      </form>
+    </div>
+  </div>
+</div>
+{% else %}
+
+<nav class="UnderlineNav" aria-label="Workflow run status filters">
+  {% for tab in tabs %}
+  <a class="UnderlineNav-item{% if tab.key == active_status %} selected{% endif %}" href="{{ tab.url }}">
+    {{ tab.label }}
+    <span class="Counter">{{ tab.count }}</span>
+  </a>
+  {% endfor %}
+</nav>
+
+<form class="filter-bar" method="get" action="/actions" role="search">
+  <input type="hidden" name="status" value="{{ active_status }}">
+
+  <!-- Repository Dropdown Selector -->
+  <div class="repo-select-wrap">
+    {{ octicon("repo", 14) }}
+    <select class="form-select" name="repo" onchange="this.form.submit()" aria-label="Select repository">
+      {% for r in tracked_repositories %}
+      <option value="{{ r.repo_name }}"{% if r.repo_name == active_repo %} selected{% endif %}>
+        {{ r.repo_name }}
+      </option>
+      {% endfor %}
+    </select>
+  </div>
+
+  <div class="search-input">
+    {{ octicon("search", 16) }}
+    <input class="form-control" type="search" name="q" value="{{ search_query or '' }}"
+           placeholder="Search by workflow, branch, or commit..." aria-label="Search workflow runs">
+  </div>
+
+  <button class="btn btn-sm" type="submit">Filter</button>
+  {% if search_query %}
+  <a class="btn btn-sm btn-invisible" href="{{ clear_url }}">Clear</a>
+  {% endif %}
+</form>
+
+<section class="Box" aria-labelledby="runs-heading">
+  <div class="Box-header">
+    <h2 id="runs-heading">
+      {{ active_status_label }}
+      <span class="Counter">{{ runs|length }}</span>
+    </h2>
+    <div class="d-flex flex-items-center" style="gap: 12px;">
+      {% if active_repo %}
+      <a class="table-runLink text-small" href="https://github.com/{{ active_repo }}" target="_blank" rel="noopener" title="Open repository on GitHub">
+        {{ octicon("link-external", 12) }} GitHub
+      </a>
+      <form method="post" action="/actions/repositories/remove" class="d-inline" onsubmit="return confirm('Untrack repository {{ active_repo }}?')">
+        <input type="hidden" name="repo_name" value="{{ active_repo }}">
+        <button type="submit" class="btn btn-sm btn-invisible text-danger" title="Untrack this repository" style="padding: 2px 6px;">
+          {{ octicon("trash", 14) }}
+        </button>
+      </form>
+      {% endif %}
+    </div>
+  </div>
+
+  {% if runs %}
+  <div class="table-wrap">
+    <table class="table" id="runs-table">
+      <thead>
+        <tr>
+          <th scope="col" class="col-status">Status</th>
+          <th scope="col">Workflow run</th>
+          <th scope="col" style="width: 170px;">Branch</th>
+          <th scope="col" style="width: 130px;">Run</th>
+          <th scope="col" style="width: 130px;">Executed</th>
+          <th scope="col" class="col-action" style="width: 160px;">Action</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for run in runs %}
+        {% set existing_job = jobs_by_run_id.get(run.id) %}
+        <tr>
+          <td class="col-status">
+            <span class="status-icon">
+              {% if run.conclusion in ("failure", "timed_out", "action_required") %}
+              <span class="text-danger" title="Failed">{{ octicon("x-circle-fill", 16) }}</span>
+              {% elif run.conclusion == "success" %}
+              <span class="text-success" title="Success">{{ octicon("check-circle-fill", 16) }}</span>
+              {% elif run.status in ("in_progress", "queued", "waiting") %}
+              <span class="text-warning" title="Running">{{ octicon("dot-fill", 16) }}</span>
+              {% else %}
+              <span class="text-muted" title="{{ run.conclusion or run.status }}">{{ octicon("dot-fill", 16) }}</span>
+              {% endif %}
+            </span>
+          </td>
+          <td>
+            <a class="table-primaryLink" href="{{ run.html_url }}" target="_blank" rel="noopener">
+              {{ run.name }}
+            </a>
+            <div class="table-secondary text-truncate" style="max-width: 440px;" title="{{ run.commit_message }}">
+              {{ run.commit_message }}
+              {% if run.actor %}
+              <span class="text-muted">· by {{ run.actor }}</span>
+              {% endif %}
+            </div>
+          </td>
+          <td>
+            <span class="branch-name" title="{{ run.head_branch }}">
+              {{ octicon("git-branch", 12) }} {{ run.head_branch }}
+            </span>
+          </td>
+          <td>
+            <a class="table-runLink" href="{{ run.html_url }}" target="_blank" rel="noopener" title="Open workflow run on GitHub">
+              #{{ run.run_number }} {{ octicon("link-external", 12) }}
+            </a>
+            <div class="table-secondary font-mono">{{ run.head_sha|short_sha }}</div>
+          </td>
+          <td>
+            <span class="text-muted text-small" title="{{ run.created_at }}">
+              {{ run.created_at|relative_time }}
+            </span>
+          </td>
+          <td class="col-action table-actions">
+            {% if run.conclusion in ("failure", "timed_out", "action_required") %}
+              {% if existing_job %}
+                {% if existing_job.status == "pr_opened" %}
+                <a class="btn btn-sm btn-outline text-success" href="/jobs/{{ existing_job.id }}" title="View verified PR">
+                  {{ octicon("git-pull-request", 14) }} PR #{{ existing_job.pull_request_number or 'opened' }}
+                </a>
+                {% elif existing_job.status in ("queued", "extracting", "diagnosing", "verifying") %}
+                <a class="btn btn-sm btn-outline" href="/jobs/{{ existing_job.id }}" title="Remediation in progress">
+                  {{ octicon("sync", 14) }} {{ existing_job.status|capitalize }}
+                </a>
+                {% else %}
+                <form method="post" action="/actions/runs/{{ run.id }}/heal" class="d-inline">
+                  <input type="hidden" name="repo_name" value="{{ active_repo }}">
+                  <input type="hidden" name="branch_name" value="{{ run.head_branch }}">
+                  <input type="hidden" name="commit_sha" value="{{ run.head_sha }}">
+                  <input type="hidden" name="workflow_name" value="{{ run.name }}">
+                  <button class="btn btn-sm btn-outline" type="submit" title="Retry Patchwork remediation">
+                    {{ octicon("sync", 14) }} Retry
+                  </button>
+                </form>
+                {% endif %}
+              {% else %}
+              <form method="post" action="/actions/runs/{{ run.id }}/heal" class="d-inline">
+                <input type="hidden" name="repo_name" value="{{ active_repo }}">
+                <input type="hidden" name="branch_name" value="{{ run.head_branch }}">
+                <input type="hidden" name="commit_sha" value="{{ run.head_sha }}">
+                <input type="hidden" name="workflow_name" value="{{ run.name }}">
+                <button class="btn btn-sm btn-primary" type="submit" title="Diagnose, sandbox-verify, and open PR">
+                  {{ octicon("zap", 14) }} Run Job
+                </button>
+              </form>
+              {% endif %}
+            {% elif run.conclusion == "success" %}
+              <span class="text-muted text-small">{{ octicon("check", 14) }} Passed</span>
+            {% elif run.status in ("in_progress", "queued", "waiting") %}
+              <span class="text-muted text-small">{{ octicon("sync", 14) }} Running</span>
+            {% else %}
+              <span class="text-muted text-small">—</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="blankslate p-5 text-center">
+    <div class="mb-3">
+      {% if active_status == "failed" %}
+      <span class="text-success">{{ octicon("check-circle-fill", 32) }}</span>
+      {% else %}
+      <span class="text-muted">{{ octicon("workflow", 32) }}</span>
+      {% endif %}
+    </div>
+    <h2 class="mb-1">
+      {% if active_status == "failed" %}
+      No failed workflow runs
+      {% else %}
+      No {{ active_status }} workflow runs
+      {% endif %}
+    </h2>
+    <p class="text-muted text-small mb-0">
+      {% if active_status == "failed" %}
+      All recent workflow runs for <strong>{{ active_repo }}</strong> have passed or completed cleanly.
+      {% else %}
+      No workflow runs found matching this filter for <strong>{{ active_repo }}</strong>.
+      {% endif %}
+    </p>
+  </div>
+  {% endif %}
+</section>
+{% endif %}
+{% endblock %}

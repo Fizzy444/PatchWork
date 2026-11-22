@@ -232,10 +232,12 @@ class PipelineOrchestrator:
                 diff_patch=initial_diff,
                 tokens_used=total_tokens
             )
+            use_docker = settings.USE_DOCKER_SANDBOX and self.verifier.docker_manager.is_available()
+            runner_desc = "Docker container (isolated sandbox)" if use_docker else "local runner (isolated subprocess fallback)"
             await record_job_event(
                 job_id=job_id,
                 stage="verifying",
-                message="Initializing isolated sandbox environment for test verification...",
+                message=f"Initializing isolated sandbox environment ({runner_desc}) for test verification...",
                 level="info"
             )
 
@@ -255,14 +257,33 @@ class PipelineOrchestrator:
                 if len(repo_files_to_verify) == 1:
                     repo_files_to_verify = self._build_default_repo_files(failing_file, source_code)
 
+                # Fetch package __init__.py if failing_file is inside a package subdirectory
+                file_dir = os.path.dirname(failing_file).replace("\\", "/")
+                if file_dir:
+                    init_path = f"{file_dir}/__init__.py"
+                    if init_path not in repo_files_to_verify:
+                        remote_init = await github_client.get_file_content(
+                            repo_name, init_path, job_msg.commit_sha, installation_id=installation_id
+                        )
+                        if remote_init:
+                            repo_files_to_verify[init_path] = remote_init
+
+            # Target the specific failing test to prevent unrelated pre-existing failures from masking valid fixes
+            test_cmd = "pytest -v"
+            if error_context.test_file and error_context.test_name:
+                test_cmd = f"pytest -v {error_context.test_file}::{error_context.test_name}"
+            elif error_context.test_file:
+                test_cmd = f"pytest -v {error_context.test_file}"
+
             verification = await self.verifier.verify_and_heal(
                 job_id=job_id,
                 repo_files=repo_files_to_verify,
                 initial_diff=initial_diff,
                 target_file=failing_file,
                 code_context=focused_code_context,
-                test_command="pytest -v",
-                max_attempts=settings.MAX_RETRY_ATTEMPTS
+                test_command=test_cmd,
+                max_attempts=settings.MAX_RETRY_ATTEMPTS,
+                pre_existing_failures=error_context.all_failed_tests
             )
 
             if not verification.success:

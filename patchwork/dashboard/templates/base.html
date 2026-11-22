@@ -11,7 +11,7 @@
   <link rel="icon" href="/static/favicon.ico?v=4" sizes="any">
   <link rel="apple-touch-icon" href="/static/apple-touch-icon.png?v=4">
   <link rel="mask-icon" href="/static/favicon.svg?v=4" color="#0969da">
-  <link rel="stylesheet" href="/static/css/app.css">
+  <link rel="stylesheet" href="/static/css/app.css?v=2.1">
   <script>
     (function () {
       try {
@@ -35,6 +35,9 @@
         {% if current_user %}
         <a class="AppHeader-navItem{% if active == 'overview' %} is-active{% endif %}" href="/overview">
           {{ octicon("pulse", 16) }}<span>Overview</span>
+        </a>
+        <a class="AppHeader-navItem{% if active == 'actions' %} is-active{% endif %}" href="/actions">
+          {{ octicon("play", 16) }}<span>Actions</span>
         </a>
         <a class="AppHeader-navItem{% if active == 'jobs' %} is-active{% endif %}" href="/jobs">
           {{ octicon("checklist", 16) }}<span>Jobs</span>
@@ -103,7 +106,7 @@
     </div>
   </footer>
 
-  <script src="/static/js/app.js"></script>
+  <script src="/static/js/app.js?v=2.2"></script>
   {% block scripts %}{% endblock %}
 </body>
 </html>

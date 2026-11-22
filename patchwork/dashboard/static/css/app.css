@@ -559,6 +559,45 @@ p {
   color: var(--fg-default);
 }
 
+.btn-octicon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px;
+  color: var(--fg-muted);
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  cursor: pointer;
+  line-height: 1;
+  transition: color 0.12s ease, background-color 0.12s ease;
+}
+
+.btn-octicon:hover {
+  color: var(--fg-default);
+  background-color: var(--neutral-subtle);
+}
+
+.btn-outline {
+  color: var(--accent-fg);
+}
+
+.btn-outline:hover {
+  color: #ffffff;
+  background-color: var(--accent-emphasis);
+  border-color: var(--accent-emphasis);
+}
+
+.btn-outline.text-success {
+  color: var(--success-fg);
+}
+
+.btn-outline.text-success:hover {
+  color: #ffffff;
+  background-color: var(--success-emphasis);
+  border-color: var(--success-emphasis);
+}
+
 .btn-block {
   width: 100%;
 }
@@ -2930,6 +2969,214 @@ textarea.form-control {
 
 .table-actions {
   white-space: nowrap;
+}
+
+/* ==========================================================================
+   Actions Explorer & Repository Picker Styles
+   ========================================================================== */
+
+/* Repository Selector in Filter Bar */
+.repo-select-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.repo-select-wrap .octicon {
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--fg-muted);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.repo-select-wrap .form-select {
+  height: 32px;
+  min-width: 220px;
+  max-width: 320px;
+  padding-left: 32px;
+  padding-right: 30px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg-default);
+  background-color: var(--canvas-default);
+  border: 1px solid var(--border-default);
+  border-radius: 6px;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' width='16' height='16'%3E%3Cpath fill='%23656d76' d='m4.427 7.427 3.396 3.396a.25.25 0 0 0 .354 0l3.396-3.396A.25.25 0 0 0 11.396 7H4.604a.25.25 0 0 0-.177.427Z'%3E%3C/path%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 14px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+[data-color-mode="dark"] .repo-select-wrap .form-select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' width='16' height='16'%3E%3Cpath fill='%237d8590' d='m4.427 7.427 3.396 3.396a.25.25 0 0 0 .354 0l3.396-3.396A.25.25 0 0 0 11.396 7H4.604a.25.25 0 0 0-.177.427Z'%3E%3C/path%3E%3C/svg%3E");
+}
+
+.repo-select-wrap .form-select:hover {
+  background-color: var(--canvas-subtle);
+  border-color: var(--border-muted);
+}
+
+.repo-select-wrap .form-select:focus {
+  outline: none;
+  border-color: var(--accent-fg);
+  box-shadow: 0 0 0 3px var(--accent-subtle);
+}
+
+/* Primer Utilities & Details Reset */
+.position-relative {
+  position: relative !important;
+}
+
+.d-inline-block {
+  display: inline-block !important;
+}
+
+.flex-justify-end {
+  justify-content: flex-end !important;
+}
+
+.flex-justify-center {
+  justify-content: center !important;
+}
+
+.form-control-sm {
+  padding: 3px 8px !important;
+  font-size: 12px !important;
+  line-height: 20px !important;
+  height: 28px !important;
+}
+
+.details-reset {
+  position: relative;
+  display: inline-block;
+}
+
+.details-reset > summary {
+  list-style: none !important;
+  cursor: pointer;
+  user-select: none;
+}
+
+.details-reset > summary::-webkit-details-marker,
+.details-reset > summary::marker {
+  display: none !important;
+}
+
+/* ------------------------------------------------------------------------- */
+/* GitHub Primer Popover Specification                                       */
+/* ------------------------------------------------------------------------- */
+
+.Popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 100;
+  display: block;
+}
+
+.Popover-message {
+  position: relative;
+  width: 320px;
+  background-color: var(--canvas-overlay, var(--canvas-default));
+  border: 1px solid var(--border-default);
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgba(1, 4, 9, 0.28), 0 1px 3px rgba(1, 4, 9, 0.12);
+  text-align: left;
+}
+
+/* Caret pointing up at the button */
+.Popover-message--bottom-right::before,
+.Popover-message--bottom-right::after {
+  position: absolute;
+  display: inline-block;
+  width: 0;
+  height: 0;
+  content: "";
+  pointer-events: none;
+  border-style: solid;
+}
+
+.Popover-message--bottom-right::before {
+  top: -16px;
+  right: 20px;
+  border-width: 8px;
+  border-color: transparent transparent var(--border-default) transparent;
+}
+
+.Popover-message--bottom-right::after {
+  top: -14px;
+  right: 21px;
+  border-width: 7px;
+  border-color: transparent transparent var(--canvas-subtle) transparent;
+}
+
+.Popover-header {
+  padding: 10px 14px;
+  background-color: var(--canvas-subtle);
+  border-bottom: 1px solid var(--border-muted);
+  border-top-left-radius: 5px;
+  border-top-right-radius: 5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg-default);
+}
+
+.Popover-body {
+  padding: 14px;
+}
+
+.Popover-footer {
+  padding: 10px 14px;
+  background-color: var(--canvas-subtle);
+  border-top: 1px solid var(--border-muted);
+  border-bottom-left-radius: 5px;
+  border-bottom-right-radius: 5px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* Actions Table Column Formatting */
+.table td.col-status,
+.table th.col-status {
+  width: 44px;
+  text-align: center;
+  padding-left: 12px;
+  padding-right: 8px;
+}
+
+.table td.col-status .status-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+}
+
+.table td.col-action,
+.table th.col-action {
+  text-align: right;
+  white-space: nowrap;
+}
+
+@media (max-width: 768px) {
+  .repo-select-wrap {
+    width: 100%;
+  }
+  .repo-select-wrap .form-select {
+    width: 100%;
+    max-width: none;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

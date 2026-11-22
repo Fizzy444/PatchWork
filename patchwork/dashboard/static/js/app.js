@@ -13,6 +13,19 @@
   var X_PATH = "M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.749.749 0 0 1 1.275.326.749.749 0 0 1-.215.734L9.06 8l3.22 3.22a.749.749 0 0 1-.326 1.275.749.749 0 0 1-.734-.215L8 9.06l-3.22 3.22a.751.751 0 0 1-1.042-.018.751.751 0 0 1-.018-1.042L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z";
   var SYNC_PATH = "M1.705 8.005a.75.75 0 0 1 .834.656 5.5 5.5 0 0 0 9.592 2.97l-1.204-1.204a.25.25 0 0 1 .177-.427h3.646a.25.25 0 0 1 .25.25v3.646a.25.25 0 0 1-.427.177l-1.38-1.38A7.002 7.002 0 0 1 1.05 8.84a.75.75 0 0 1 .656-.834ZM8 2.5a5.487 5.487 0 0 0-4.131 1.869l1.204 1.204A.25.25 0 0 1 4.896 6H1.25A.25.25 0 0 1 1 5.75V2.104a.25.25 0 0 1 .427-.177l1.38 1.38A7.002 7.002 0 0 1 14.95 7.16a.75.75 0 0 1-1.49.178A5.5 5.5 0 0 0 8 2.5Z";
   var STOP_PATH = "M4.25 2.5a1.75 1.75 0 0 0-1.75 1.75v7.5c0 .966.784 1.75 1.75 1.75h7.5A1.75 1.75 0 0 0 13.5 11.75v-7.5A1.75 1.75 0 0 0 11.75 2.5h-7.5Z";
+  var CHECK_CIRCLE_FILL = "M8 16A8 8 0 1 1 8 0a8 8 0 0 1 0 16Zm3.78-9.72a.751.751 0 0 0-.018-1.042.751.751 0 0 0-1.042-.018L6.75 9.19 5.28 7.72a.751.751 0 0 0-1.042.018.751.751 0 0 0-.018 1.042l2 2a.75.75 0 0 0 1.06 0Z";
+  var X_CIRCLE_FILL = "M2.343 13.657A8 8 0 1 1 13.658 2.343 8 8 0 0 1 2.343 13.657ZM6.03 4.97a.751.751 0 0 0-1.042.018.751.751 0 0 0-.018 1.042L6.94 8 4.97 9.97a.749.749 0 0 0 .326 1.275.749.749 0 0 0 .734-.215L8 9.06l1.97 1.97a.749.749 0 0 0 1.275-.326.749.749 0 0 0-.215-.734L9.06 8l1.97-1.97a.749.749 0 0 0-.326-1.275.749.749 0 0 0-.734.215L8 6.94Z";
+  var CHEVRON_RIGHT = "M6.22 3.22a.75.75 0 0 1 1.06 0l4.25 4.25a.751.751 0 0 1 0 1.06l-4.25 4.25a.751.751 0 0 1-1.042-.018.751.751 0 0 1-.018-1.042L9.94 8 6.22 4.28a.75.75 0 0 1 0-1.06Z";
+
+  function escapeHtml(str) {
+    if (!str) return "";
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#039;");
+  }
 
   function iconMarkup(path, size) {
     size = size || 16;
@@ -344,6 +357,146 @@
         actionsWrap.insertBefore(prLink, actionsWrap.lastElementChild);
       }
     }
+    // Sidebar attempts count
+    var sidebarCount = document.querySelector("[data-sidebar-attempts]");
+    if (sidebarCount && job.attempts_count !== undefined) {
+      sidebarCount.textContent = job.attempts_count + " / 3";
+    }
+  }
+
+  function attemptContentKey(attempt) {
+    return JSON.stringify([
+      attempt.attempt_number || 1,
+      !!attempt.passed,
+      attempt.patch_diff || "",
+      attempt.test_output || ""
+    ]);
+  }
+
+  function syncAttemptsToggle() {
+    var btn = document.getElementById("attempts-toggle-btn");
+    var list = document.getElementById("attempts-list");
+    if (!btn || !list) return;
+    var cards = list.querySelectorAll(".attempt");
+    btn.style.display = cards.length ? "" : "none";
+    if (!cards.length) return;
+    var allOpen = true;
+    cards.forEach(function (card) {
+      if (!card.hasAttribute("open")) allOpen = false;
+    });
+    var label = allOpen ? "Collapse all" : "Expand all";
+    if (btn.textContent !== label) btn.textContent = label;
+    btn.setAttribute("aria-label", label + " sandbox attempts");
+  }
+
+  function wireAttemptToggle(card) {
+    if (!card || card.hasAttribute("data-toggle-wired")) return;
+    card.setAttribute("data-toggle-wired", "");
+    card.addEventListener("toggle", syncAttemptsToggle);
+  }
+
+  function handlePatchAttempt(attempt) {
+    if (!attempt || !attempt.job_id) return;
+    if (currentJobId && attempt.job_id === currentJobId) {
+      var attemptsList = document.getElementById("attempts-list");
+      var attemptsEmpty = document.getElementById("attempts-empty");
+      var countLabel = document.getElementById("attempts-count-label");
+      var sidebarCount = document.querySelector("[data-sidebar-attempts]");
+
+      if (attemptsEmpty) attemptsEmpty.style.display = "none";
+      if (attemptsList) attemptsList.style.display = "flex";
+
+      var num = attempt.attempt_number || 1;
+      var contentKey = attemptContentKey(attempt);
+      var existing = attemptsList ? attemptsList.querySelector('[data-attempt-number="' + num + '"]') : null;
+
+      var stateClass = attempt.passed ? "open" : "closed";
+      var stateIcon = attempt.passed ? CHECK_CIRCLE_FILL : X_CIRCLE_FILL;
+      var stateLabel = attempt.passed ? "Passed" : "Failed";
+
+      var diffSection = "";
+      if (attempt.patch_diff) {
+        diffSection = '<h4>Proposed patch</h4><pre class="code-block">' + escapeHtml(attempt.patch_diff) + '</pre>';
+      }
+
+      var outputSection = "";
+      if (attempt.test_output) {
+        var truncated = attempt.test_output.length > 6000 ? "\n\n… output truncated (" + attempt.test_output.length.toLocaleString() + " characters total)" : "";
+        outputSection = '<h4>Test output</h4><pre class="code-block">' + escapeHtml(attempt.test_output.substring(0, 6000)) + truncated + '</pre>';
+      } else {
+        outputSection = '<h4>Test output</h4><p class="text-muted text-small">No test output was recorded for this attempt.</p>';
+      }
+
+      var innerHtml =
+        '<summary>' +
+          '<span class="State State--' + stateClass + '">' +
+            iconMarkup(stateIcon, 12) +
+            ' <span>' + stateLabel + '</span>' +
+          '</span>' +
+          '<strong>Attempt ' + num + '</strong>' +
+          '<span class="text-muted text-small">just now</span>' +
+          '<svg class="octicon attempt-chevron" viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="' + CHEVRON_RIGHT + '"/></svg>' +
+        '</summary>' +
+        '<div class="attempt-body">' +
+          diffSection +
+          outputSection +
+        '</div>';
+
+      if (existing) {
+        // Polling refreshes every 4s: skip unchanged cards and keep the
+        // user's disclosure state when content actually changes.
+        if (existing.getAttribute("data-attempt-content-key") !== contentKey) {
+          var wasOpen = existing.hasAttribute("open");
+          existing.innerHTML = innerHtml;
+          existing.setAttribute("data-attempt-content-key", contentKey);
+          if (wasOpen) existing.setAttribute("open", "");
+          existing.classList.add("fade-in-highlight");
+        }
+      } else if (attemptsList) {
+        var details = document.createElement("details");
+        details.className = "attempt fade-in-highlight";
+        details.setAttribute("open", "");
+        details.setAttribute("data-attempt-number", String(num));
+        details.setAttribute("data-attempt-content-key", contentKey);
+        details.innerHTML = innerHtml;
+        attemptsList.appendChild(details);
+        wireAttemptToggle(details);
+      }
+
+      var total = attemptsList ? attemptsList.querySelectorAll(".attempt").length : num;
+      if (countLabel) {
+        countLabel.textContent = total + " recorded";
+      }
+      if (sidebarCount) {
+        sidebarCount.textContent = total + " / 3";
+      }
+      syncAttemptsToggle();
+    }
+  }
+
+  function handlePatchAttemptsCleared(data) {
+    if (!data || !data.job_id) return;
+    if (currentJobId && data.job_id === currentJobId) {
+      var attemptsList = document.getElementById("attempts-list");
+      var attemptsEmpty = document.getElementById("attempts-empty");
+      var countLabel = document.getElementById("attempts-count-label");
+      var sidebarCount = document.querySelector("[data-sidebar-attempts]");
+
+      if (attemptsList) {
+        attemptsList.innerHTML = "";
+        attemptsList.style.display = "none";
+      }
+      if (attemptsEmpty) {
+        attemptsEmpty.style.display = "block";
+      }
+      if (countLabel) {
+        countLabel.textContent = "0 recorded";
+      }
+      if (sidebarCount) {
+        sidebarCount.textContent = "0 / 3";
+      }
+      syncAttemptsToggle();
+    }
   }
 
   // Hook Re-run Form on Job Detail Page (AJAX submission)
@@ -359,10 +512,11 @@
       btn.classList.add("is-loading");
       if (btnText) btnText.textContent = "Queuing re-run...";
 
-      // Clear console log
+      // Clear console log and sandbox attempts immediately
       if (consoleLogBody) {
         consoleLogBody.innerHTML = '<div class="console-empty text-muted text-small" id="console-empty">Re-run initiated. Waiting for events...</div>';
       }
+      handlePatchAttemptsCleared({ job_id: currentJobId });
       if (streamIndicator && streamText) {
         streamIndicator.classList.add("is-live");
         streamText.textContent = "Live";
@@ -667,6 +821,20 @@
       } catch (err) {}
     });
 
+    es.addEventListener("patch_attempt", function (e) {
+      try {
+        var data = JSON.parse(e.data);
+        handlePatchAttempt(data);
+      } catch (err) {}
+    });
+
+    es.addEventListener("patch_attempts_cleared", function (e) {
+      try {
+        var data = JSON.parse(e.data);
+        handlePatchAttemptsCleared(data);
+      } catch (err) {}
+    });
+
     es.onerror = function () {
       // EventSource will automatically retry connection
     };
@@ -691,9 +859,81 @@
             if (job.events && job.events.length) {
               job.events.forEach(function (ev) { appendConsoleEvent(ev); });
             }
+            if (job.attempts && job.attempts.length) {
+              job.attempts.forEach(function (att) { handlePatchAttempt(att); });
+            }
           }
         })
         .catch(function () {});
     }, 4000);
   }
+
+  // Sandbox attempts accordion: expand/collapse all cards with one control.
+  var attemptsToggle = document.getElementById("attempts-toggle-btn");
+  if (attemptsToggle) {
+    attemptsToggle.addEventListener("click", function () {
+      var attemptsList = document.getElementById("attempts-list");
+      if (!attemptsList) return;
+      var cards = attemptsList.querySelectorAll(".attempt");
+      var expand = false;
+      cards.forEach(function (card) {
+        if (!card.hasAttribute("open")) expand = true;
+      });
+      cards.forEach(function (card) {
+        if (expand) card.setAttribute("open", "");
+        else card.removeAttribute("open");
+      });
+      syncAttemptsToggle();
+    });
+  }
+  document.querySelectorAll("#attempts-list .attempt").forEach(wireAttemptToggle);
+  syncAttemptsToggle();
+
+  // Details popovers click-outside and escape key handler (exclude .attempt so multiple can stay open)
+  document.addEventListener("click", function (event) {
+    var openDropdowns = document.querySelectorAll("details[open]:not(.attempt)");
+    openDropdowns.forEach(function (details) {
+      if (!details.contains(event.target)) {
+        details.removeAttribute("open");
+      }
+    });
+  });
+
+  document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape") {
+      var openDropdowns = document.querySelectorAll("details[open]:not(.attempt)");
+      openDropdowns.forEach(function (details) {
+        details.removeAttribute("open");
+      });
+    }
+  });
+
+  // Details popovers autofocus input when opened
+  var trackDetails = document.getElementById("track-repo-details");
+  if (trackDetails) {
+    trackDetails.addEventListener("toggle", function () {
+      if (trackDetails.open) {
+        var input = trackDetails.querySelector("input[name='repo_name']");
+        if (input) {
+          setTimeout(function () { input.focus(); }, 40);
+        }
+      }
+    });
+  }
+  // Dialog backdrop click-to-close handler
+  var primerDialogs = document.querySelectorAll("dialog.primer-dialog");
+  primerDialogs.forEach(function (dlg) {
+    dlg.addEventListener("click", function (event) {
+      var rect = dlg.getBoundingClientRect();
+      var isInDialog = (
+        rect.top <= event.clientY &&
+        event.clientY <= rect.top + rect.height &&
+        rect.left <= event.clientX &&
+        event.clientX <= rect.left + rect.width
+      );
+      if (!isInDialog) {
+        dlg.close();
+      }
+    });
+  });
 })();

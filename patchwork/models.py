@@ -123,6 +123,20 @@ class UserSessionRecord(Base):
     user: Mapped["UserRecord"] = relationship("UserRecord")
 
 
+class TrackedRepositoryRecord(Base):
+    __tablename__ = "tracked_repositories"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    repo_name: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    installation_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    default_branch: Mapped[str] = mapped_column(String(64), default="main")
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
+    )
+
+
 # Pydantic Schemas for API / Dashboard
 class PatchAttemptSchema(BaseModel):
     model_config = ConfigDict(from_attributes=True)

@@ -8,7 +8,7 @@ import os
 import time
 import base64
 import logging
-from typing import Optional, Dict, Any, Tuple
+from typing import Optional, Dict, Any, Tuple, List
 import httpx
 import jwt
 
@@ -288,6 +288,287 @@ class GitHubClient:
                 return pr_data["html_url"], pr_data["number"]
 
             raise RuntimeError(f"Failed to create PR: {pr_resp.text}")
+
+    async def list_available_repositories(self) -> List[Dict[str, Any]]:
+        """
+        Discovers repositories accessible via GitHub App installations or Personal Access Token.
+        Falls back to demo repositories if no credentials exist or in mock mode.
+        """
+        repos: List[Dict[str, Any]] = []
+        app_jwt = self._generate_app_jwt()
+
+        # 1. GitHub App Installations
+        if app_jwt:
+            try:
+                headers = {
+                    "Authorization": f"Bearer {app_jwt}",
+                    "Accept": "application/vnd.github+json"
+                }
+                async with httpx.AsyncClient(timeout=30.0) as client:
+                    inst_resp = await client.get("https://api.github.com/app/installations", headers=headers)
+                    if inst_resp.status_code == 200:
+                        installations = inst_resp.json()
+                        for inst in installations:
+                            inst_id = inst.get("id")
+                            inst_token = await self.get_installation_token(inst_id)
+                            if not inst_token:
+                                continue
+                            inst_headers = {
+                                "Authorization": f"Bearer {inst_token}",
+                                "Accept": "application/vnd.github+json"
+                            }
+                            repo_resp = await client.get(
+                                "https://api.github.com/installation/repositories?per_page=100",
+                                headers=inst_headers
+                            )
+                            if repo_resp.status_code == 200:
+                                for r in repo_resp.json().get("repositories", []):
+                                    repos.append({
+                                        "full_name": r.get("full_name"),
+                                        "default_branch": r.get("default_branch", "main"),
+                                        "description": r.get("description") or "",
+                                        "private": r.get("private", False),
+                                        "installation_id": inst_id
+                                    })
+            except Exception as e:
+                logger.warning(f"Error querying GitHub App installations: {e}")
+
+        # 2. Personal Access Token (if no app or no repos found)
+        if not repos and self.token:
+            try:
+                headers = {
+                    "Authorization": f"Bearer {self.token}",
+                    "Accept": "application/vnd.github+json"
+                }
+                async with httpx.AsyncClient(timeout=30.0) as client:
+                    user_resp = await client.get(
+                        "https://api.github.com/user/repos?per_page=100&sort=updated",
+                        headers=headers
+                    )
+                    if user_resp.status_code == 200:
+                        for r in user_resp.json():
+                            repos.append({
+                                "full_name": r.get("full_name"),
+                                "default_branch": r.get("default_branch", "main"),
+                                "description": r.get("description") or "",
+                                "private": r.get("private", False),
+                                "installation_id": None
+                            })
+            except Exception as e:
+                logger.warning(f"Error querying GitHub user repos with PAT: {e}")
+
+        # 3. Fallback mock repositories if no credentials or GitHub returned nothing
+        if not repos:
+            logger.info("Using simulated repositories for local development/demo mode.")
+            return [
+                {
+                    "full_name": "demo-org/payment-service",
+                    "default_branch": "main",
+                    "description": "Core payment processing microservice",
+                    "private": False,
+                    "installation_id": None,
+                },
+                {
+                    "full_name": "demo-org/auth-service",
+                    "default_branch": "main",
+                    "description": "Authentication and user token service",
+                    "private": False,
+                    "installation_id": None,
+                },
+            ]
+
+        # Deduplicate by full_name
+        seen = set()
+        deduped = []
+        for r in repos:
+            if r["full_name"] and r["full_name"] not in seen:
+                seen.add(r["full_name"])
+                deduped.append(r)
+        return deduped
+
+    async def fetch_workflow_runs(
+        self,
+        repo_name: str,
+        status: Optional[str] = None,
+        per_page: int = 30,
+        installation_id: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        """
+        Fetches workflow runs for a repository.
+        Supports status filter ('failed', 'in_progress', 'all').
+        """
+        token = await self.get_effective_token(installation_id)
+        if not token:
+            return self._get_mock_workflow_runs(repo_name, status)
+
+        url = f"https://api.github.com/repos/{repo_name}/actions/runs?per_page={per_page}"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json"
+        }
+
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.get(url, headers=headers)
+                if resp.status_code == 200:
+                    raw_runs = resp.json().get("workflow_runs", [])
+                    parsed_runs = []
+                    for r in raw_runs:
+                        run_item = {
+                            "id": r.get("id"),
+                            "name": r.get("name") or "CI",
+                            "head_branch": r.get("head_branch") or "main",
+                            "head_sha": r.get("head_sha") or "HEAD",
+                            "conclusion": r.get("conclusion"),
+                            "status": r.get("status"),
+                            "html_url": r.get("html_url") or f"https://github.com/{repo_name}/actions/runs/{r.get('id')}",
+                            "run_number": r.get("run_number") or r.get("id"),
+                            "event": r.get("event") or "push",
+                            "created_at": r.get("created_at") or "",
+                            "updated_at": r.get("updated_at") or "",
+                            "actor": (r.get("actor") or {}).get("login", "developer"),
+                            "commit_message": (r.get("head_commit") or {}).get("message", "Commit")
+                        }
+                        # Apply status filter
+                        if status == "failed" and run_item["conclusion"] not in ("failure", "timed_out", "action_required"):
+                            continue
+                        if status == "in_progress" and run_item["status"] not in ("in_progress", "queued", "waiting"):
+                            continue
+                        parsed_runs.append(run_item)
+                    return parsed_runs
+                logger.warning(f"Failed to fetch workflow runs from GitHub ({resp.status_code}). Using mock runs.")
+                return self._get_mock_workflow_runs(repo_name, status)
+        except Exception as e:
+            logger.warning(f"Error fetching workflow runs for {repo_name} ({e}). Using mock runs.")
+            return self._get_mock_workflow_runs(repo_name, status)
+
+    async def fetch_workflow_run(
+        self,
+        repo_name: str,
+        run_id: int,
+        installation_id: Optional[int] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Fetches a specific workflow run by ID."""
+        token = await self.get_effective_token(installation_id)
+        if not token:
+            for r in self._get_mock_workflow_runs(repo_name):
+                if r["id"] == run_id:
+                    return r
+            return {
+                "id": run_id,
+                "name": "CI",
+                "head_branch": "main",
+                "head_sha": "a1b2c3d4e5f6",
+                "conclusion": "failure",
+                "status": "completed",
+                "html_url": f"https://github.com/{repo_name}/actions/runs/{run_id}",
+                "run_number": run_id,
+                "event": "push",
+                "created_at": "2026-11-19T10:00:00Z",
+                "updated_at": "2026-11-19T10:05:00Z",
+                "actor": "octocat",
+                "commit_message": "fix: update math service",
+            }
+
+        url = f"https://api.github.com/repos/{repo_name}/actions/runs/{run_id}"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json"
+        }
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.get(url, headers=headers)
+                if resp.status_code == 200:
+                    r = resp.json()
+                    return {
+                        "id": r.get("id"),
+                        "name": r.get("name") or "CI",
+                        "head_branch": r.get("head_branch") or "main",
+                        "head_sha": r.get("head_sha") or "HEAD",
+                        "conclusion": r.get("conclusion"),
+                        "status": r.get("status"),
+                        "html_url": r.get("html_url") or f"https://github.com/{repo_name}/actions/runs/{run_id}",
+                        "run_number": r.get("run_number") or run_id,
+                        "event": r.get("event") or "push",
+                        "created_at": r.get("created_at") or "",
+                        "updated_at": r.get("updated_at") or "",
+                        "actor": (r.get("actor") or {}).get("login", "developer"),
+                        "commit_message": (r.get("head_commit") or {}).get("message", "Commit")
+                    }
+        except Exception as e:
+            logger.warning(f"Error fetching workflow run #{run_id}: {e}")
+        return None
+
+    def _get_mock_workflow_runs(self, repo_name: str, status: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Simulated workflow runs for local testing and demo mode."""
+        runs = [
+            {
+                "id": 9812401,
+                "name": "Pytest Suite",
+                "head_branch": "main",
+                "head_sha": "a1b2c3d4e5f67890123456789abcdef012345678",
+                "conclusion": "failure",
+                "status": "completed",
+                "html_url": f"https://github.com/{repo_name}/actions/runs/9812401",
+                "run_number": 142,
+                "event": "push",
+                "created_at": "2026-11-19T09:42:00Z",
+                "updated_at": "2026-11-19T09:44:12Z",
+                "actor": "alex-dev",
+                "commit_message": "refactor: optimize integer division in math service"
+            },
+            {
+                "id": 9811890,
+                "name": "Pytest Suite",
+                "head_branch": "feature/billing-webhook",
+                "head_sha": "f7e8d9c0b1a234567890abcdef0123456789abcd",
+                "conclusion": "failure",
+                "status": "completed",
+                "html_url": f"https://github.com/{repo_name}/actions/runs/9811890",
+                "run_number": 141,
+                "event": "pull_request",
+                "created_at": "2026-11-19T08:15:00Z",
+                "updated_at": "2026-11-19T08:18:40Z",
+                "actor": "sarah-qa",
+                "commit_message": "test: add edge cases for subscription renewals"
+            },
+            {
+                "id": 9809420,
+                "name": "Lint & Security Scan",
+                "head_branch": "main",
+                "head_sha": "a1b2c3d4e5f67890123456789abcdef012345678",
+                "conclusion": "success",
+                "status": "completed",
+                "html_url": f"https://github.com/{repo_name}/actions/runs/9809420",
+                "run_number": 140,
+                "event": "push",
+                "created_at": "2026-11-19T07:30:00Z",
+                "updated_at": "2026-11-19T07:32:15Z",
+                "actor": "alex-dev",
+                "commit_message": "refactor: optimize integer division in math service"
+            },
+            {
+                "id": 9807100,
+                "name": "Docker Build & Push",
+                "head_branch": "main",
+                "head_sha": "b2c3d4e5f6a17890123456789abcdef012345678",
+                "conclusion": None,
+                "status": "in_progress",
+                "html_url": f"https://github.com/{repo_name}/actions/runs/9807100",
+                "run_number": 139,
+                "event": "push",
+                "created_at": "2026-11-19T09:50:00Z",
+                "updated_at": "2026-11-19T09:51:00Z",
+                "actor": "deploy-bot",
+                "commit_message": "chore: bump base container to python 3.11-slim"
+            }
+        ]
+
+        if status == "failed":
+            return [r for r in runs if r["conclusion"] in ("failure", "timed_out", "action_required")]
+        elif status == "in_progress":
+            return [r for r in runs if r["status"] in ("in_progress", "queued", "waiting")]
+        return runs
 
     def _get_mock_failure_log(self) -> str:
         """Standard mock failure log with realistic pytest traceback."""

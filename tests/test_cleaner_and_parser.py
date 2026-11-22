@@ -56,3 +56,34 @@ def test_extract_stack_trace_locates_broken_file_and_line():
     assert context.failing_line == 18
     assert context.test_file == "tests/test_math_service.py"
     assert context.test_name == "test_divide"
+
+
+SAMPLE_MULTI_FAILURE_PYTEST_LOG = """
+==================================== FAILURES ====================================
+__________________ test_assertion_only ___________________
+tests/test_coupon.py:15: in test_assertion_only
+    assert 5 == 10
+E   AssertionError: assert 5 == 10
+__________________ test_app_crash ___________________
+tests/test_checkout.py:45: in test_app_crash
+    tax = calculate_tax(100, 0.08)
+ledger/checkout.py:207: in calculate_tax
+    tax_amount = taxable_subtotal * tax_rate
+E   TypeError: unsupported operand type(s) for *: 'decimal.Decimal' and 'float'
+=========================== short test summary info ============================
+FAILED tests/test_coupon.py::test_assertion_only - AssertionError: assert 5 == 10
+FAILED tests/test_checkout.py::test_app_crash - TypeError: unsupported operand type(s) for *: 'decimal.Decimal' and 'float'
+============================== 2 failed in 0.12s ===============================
+"""
+
+
+def test_extract_stack_trace_multi_failure_prioritizes_app_crash():
+    context = extract_stack_trace(SAMPLE_MULTI_FAILURE_PYTEST_LOG)
+    assert context is not None
+    assert context.test_name == "test_app_crash"
+    assert context.test_file == "tests/test_checkout.py"
+    assert context.failing_file == "ledger/checkout.py"
+    assert context.failing_line == 207
+    assert context.error_type == "TypeError"
+    assert "test_assertion_only" in context.all_failed_tests
+    assert "test_app_crash" in context.all_failed_tests
