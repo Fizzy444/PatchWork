@@ -225,6 +225,55 @@
         <p>Verification starts after the model produces an initial patch.</p>
       </div>
     </section>
+
+    {% if job.run_history %}
+    <section class="Box" id="run-history-section" aria-labelledby="history-heading">
+      <div class="Box-header">
+        <h2 id="history-heading">Run history</h2>
+        <span class="text-muted text-small">{{ job.run_history|length }} previous run{{ "s" if job.run_history|length != 1 }}</span>
+      </div>
+      <div class="Box-body attempts-body">
+        {% for prev in job.run_history %}
+        <details class="attempt">
+          <summary>
+            {{ status_badge(prev.status) }}
+            <strong>Run #{{ prev.run_number }}</strong>
+            <span class="text-muted text-small">
+              {% if prev.failing_file %}{{ prev.failing_file }}{% if prev.failing_line %}:{{ prev.failing_line }}{% endif %} · {% endif %}
+              {{ prev.attempts_count }} attempt{{ "s" if prev.attempts_count != 1 }} ·
+              {{ prev.duration_seconds|duration }} ·
+              {{ prev.tokens_used|number }} tokens ·
+              {{ prev.archived_at|relative_time }}
+            </span>
+            {{ octicon("chevron-right", 14, "attempt-chevron") }}
+          </summary>
+          <div class="attempt-body">
+            {% if prev.root_cause %}
+            <h4>Root cause</h4>
+            <p class="text-small mb-2">{{ prev.root_cause }}</p>
+            {% endif %}
+            {% if prev.error_summary %}
+            <h4>Result</h4>
+            <p class="text-small text-muted mb-2">{{ prev.error_summary }}</p>
+            {% endif %}
+            {% if prev.pull_request_url %}
+            <p class="mb-2">
+              <a class="btn btn-sm" href="{{ prev.pull_request_url }}" target="_blank" rel="noopener">
+                {{ octicon("git-pull-request", 14) }}
+                View PR{% if prev.pull_request_number %} #{{ prev.pull_request_number }}{% endif %}
+              </a>
+            </p>
+            {% endif %}
+            {% if prev.diff_patch %}
+            <h4>Patch</h4>
+            <pre class="code-block">{{ prev.diff_patch }}</pre>
+            {% endif %}
+          </div>
+        </details>
+        {% endfor %}
+      </div>
+    </section>
+    {% endif %}
   </div>
 
   <aside class="detail-side">
@@ -260,7 +309,7 @@
           </li>
           <li>
             <span>Failing target</span>
-            <strong class="mono">
+            <strong class="mono" data-sidebar-target>
               {% if job.failing_file %}{{ job.failing_file }}{% if job.failing_line %}:{{ job.failing_line }}{% endif %}{% else %}—{% endif %}
             </strong>
           </li>
@@ -270,11 +319,11 @@
           </li>
           <li>
             <span>Duration</span>
-            <strong>{{ job.duration_seconds|duration }}</strong>
+            <strong data-sidebar-duration>{{ job.duration_seconds|duration }}</strong>
           </li>
           <li>
             <span>Tokens</span>
-            <strong>{{ job.tokens_used|number }}</strong>
+            <strong data-sidebar-tokens>{{ job.tokens_used|number }}</strong>
           </li>
           <li>
             <span>Received</span>
@@ -308,7 +357,7 @@
     </section>
 
     {% if job.pull_request_url %}
-    <section class="Box" aria-labelledby="pr-heading">
+    <section class="Box" id="pr-sidebar-card" aria-labelledby="pr-heading">
       <div class="Box-header">
         <h2 id="pr-heading">Pull request</h2>
       </div>

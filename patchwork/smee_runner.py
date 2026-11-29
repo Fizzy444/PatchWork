@@ -18,12 +18,29 @@ import json
 import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
+from urllib.parse import urlparse
 
 import httpx
 
 from patchwork.config import settings
 
 logger = logging.getLogger("patchwork.smee")
+
+
+def _is_valid_smee_url(url: str) -> bool:
+    """Ensure URL strictly targets https://smee.io/<channel> with no SSRF host/port tricks."""
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+    return (
+        parsed.scheme.lower() == "https"
+        and (parsed.hostname or "").lower() == "smee.io"
+        and parsed.port is None
+        and not parsed.username
+        and not parsed.password
+        and bool(parsed.path.strip("/"))
+    )
 
 
 class SmeeRunner:
@@ -47,7 +64,7 @@ class SmeeRunner:
     def get_status(self) -> Dict[str, Any]:
         """Return operational status for UI dashboard and diagnostics."""
         url = (settings.PUBLIC_WEBHOOK_URL or "").strip()
-        is_smee = "smee.io" in url.lower()
+        is_smee = _is_valid_smee_url(url)
         return {
             "active": self.is_running,
             "connected": self._connected,
@@ -61,8 +78,8 @@ class SmeeRunner:
     async def start(self) -> None:
         """Start the background SSE listener if a valid smee.io URL is configured."""
         url = (settings.PUBLIC_WEBHOOK_URL or "").strip()
-        if not url or "smee.io" not in url.lower():
-            logger.debug("Smee runner not started: PUBLIC_WEBHOOK_URL is not a smee.io URL.")
+        if not _is_valid_smee_url(url):
+            logger.debug("Smee runner not started: PUBLIC_WEBHOOK_URL is not a valid https://smee.io URL.")
             return
 
         if self.is_running and self._current_url == url:
@@ -129,11 +146,8 @@ class SmeeRunner:
             elif "x-github-event" in headers:
                 post_headers["X-GitHub-Event"] = str(headers["x-github-event"])
 
-        # Re-sign with webhook secret if configured so HMAC validation passes
-        secret = settings.GITHUB_WEBHOOK_SECRET
-        if secret:
-            mac = hmac.new(secret.encode("utf-8"), msg=body_bytes, digestmod=hashlib.sha256)
-            post_headers["X-Hub-Signature-256"] = f"sha256={mac.hexdigest()}"
+        # Never re-sign untrusted Smee payloads with GITHUB_WEBHOOK_SECRET:
+        # forward the original X-Hub-Signature-256 header as received so /api/v1/webhook validates authenticity.
 
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:

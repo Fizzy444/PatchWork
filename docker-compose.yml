@@ -6,17 +6,17 @@ services:
     container_name: patchwork-gateway
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       - HOST=0.0.0.0
       - PORT=8000
       - REDIS_URL=redis://redis:6379/0
-      - DATABASE_URL=sqlite+aiosqlite:///./patchwork.db
-      - GITHUB_WEBHOOK_SECRET=patchwork_secret_token
+      - DATABASE_URL=sqlite+aiosqlite:///./data/patchwork.db
+      - GITHUB_WEBHOOK_SECRET=${GITHUB_WEBHOOK_SECRET:-}
+      - PATCHWORK_MASTER_KEY=${PATCHWORK_MASTER_KEY:-}
       - LLM_PROVIDER=gemini
     volumes:
       - ./data:/app/data
-      - /var/run/docker.sock:/var/run/docker.sock
     depends_on:
       - redis
 
@@ -27,7 +27,8 @@ services:
     command: ["python", "-c", "import asyncio; from patchwork.queue.worker import worker; asyncio.run(worker.start())"]
     environment:
       - REDIS_URL=redis://redis:6379/0
-      - DATABASE_URL=sqlite+aiosqlite:///./patchwork.db
+      - DATABASE_URL=sqlite+aiosqlite:///./data/patchwork.db
+      - PATCHWORK_MASTER_KEY=${PATCHWORK_MASTER_KEY:-}
       - LLM_PROVIDER=gemini
     volumes:
       - ./data:/app/data
@@ -39,8 +40,8 @@ services:
     image: redis:7-alpine
     container_name: patchwork-redis
     restart: unless-stopped
-    ports:
-      - "6379:6379"
+    expose:
+      - "6379"
     volumes:
       - redis-data:/data
 

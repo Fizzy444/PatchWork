@@ -343,6 +343,56 @@ async def test_job_rerun_and_timeline_events(client):
 
 
 @pytest.mark.asyncio
+async def test_job_rerun_resets_diagnosis_and_archives_run_history(client):
+    from patchwork.database import create_job_record, update_job_status, get_job
+    from patchwork.models import JobStatus
+
+    job_id = f"test-hist-{uuid.uuid4().hex[:8]}"
+    await create_job_record(
+        job_id=job_id,
+        repo_name="org/history-repo",
+        branch_name="main",
+        commit_sha="abc123456789",
+        workflow_name="CI",
+        run_id=505,
+    )
+    await update_job_status(
+        job_id=job_id,
+        status=JobStatus.FAILED,
+        failing_file="ledger/inventory.py",
+        failing_line=36,
+        error_summary="ZeroDivisionError: division by zero",
+        root_cause="Missing empty check in average_unit_cost.",
+        diff_patch="--- a/ledger/inventory.py\n+++ b/ledger/inventory.py\n@@ -1 +1 @@\n-a\n+b\n",
+        tokens_used=320,
+        duration_seconds=4.5,
+    )
+
+    rerun_res = await client.post(f"/api/v1/jobs/{job_id}/rerun")
+    assert rerun_res.status_code == 200
+
+    job = await get_job(job_id)
+    assert job is not None
+    assert job.status == "queued"
+    assert job.failing_file is None
+    assert job.root_cause is None
+    assert job.error_summary is None
+    assert job.diff_patch is None
+    assert job.tokens_used == 0
+    assert len(job.run_history) == 1
+    assert job.run_history[0].run_number == 1
+    assert job.run_history[0].status == "failed"
+    assert job.run_history[0].failing_file == "ledger/inventory.py"
+    assert job.run_history[0].root_cause == "Missing empty check in average_unit_cost."
+
+    detail_page = await client.get(f"/jobs/{job_id}")
+    assert detail_page.status_code == 200
+    assert "Run history" in detail_page.text
+    assert "Run #1" in detail_page.text
+    assert "Missing empty check in average_unit_cost." in detail_page.text
+
+
+@pytest.mark.asyncio
 async def test_job_detail_renders_stepper_and_console(client):
     from patchwork.database import create_job_record, record_job_event
 

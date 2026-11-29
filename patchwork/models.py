@@ -61,6 +61,30 @@ class HealingJobRecord(Base):
 
     attempts: Mapped[List["PatchAttemptRecord"]] = relationship("PatchAttemptRecord", back_populates="job", cascade="all, delete-orphan")
     events: Mapped[List["JobEventRecord"]] = relationship("JobEventRecord", back_populates="job", cascade="all, delete-orphan", order_by="JobEventRecord.id")
+    run_history: Mapped[List["JobRunHistoryRecord"]] = relationship("JobRunHistoryRecord", back_populates="job", cascade="all, delete-orphan", order_by="JobRunHistoryRecord.run_number.desc()")
+
+
+class JobRunHistoryRecord(Base):
+    __tablename__ = "job_run_history"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_id: Mapped[str] = mapped_column(String(64), ForeignKey("healing_jobs.id", ondelete="CASCADE"), index=True)
+    run_number: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(32))
+    failing_file: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
+    failing_line: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    error_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    root_cause: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    diff_patch: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    attempts_count: Mapped[int] = mapped_column(Integer, default=0)
+    tokens_used: Mapped[int] = mapped_column(Integer, default=0)
+    duration_seconds: Mapped[float] = mapped_column(Float, default=0.0)
+    pull_request_url: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
+    pull_request_number: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    guardrail_violation: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
+    archived_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    job: Mapped["HealingJobRecord"] = relationship("HealingJobRecord", back_populates="run_history")
 
 
 class JobEventRecord(Base):
@@ -158,6 +182,26 @@ class JobEventSchema(BaseModel):
     created_at: datetime
 
 
+class JobRunHistorySchema(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    job_id: str
+    run_number: int
+    status: str
+    failing_file: Optional[str] = None
+    failing_line: Optional[int] = None
+    error_summary: Optional[str] = None
+    root_cause: Optional[str] = None
+    diff_patch: Optional[str] = None
+    attempts_count: int
+    tokens_used: int
+    duration_seconds: float
+    pull_request_url: Optional[str] = None
+    pull_request_number: Optional[int] = None
+    guardrail_violation: Optional[str] = None
+    archived_at: datetime
+
+
 class JobResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: str
@@ -183,6 +227,7 @@ class JobResponse(BaseModel):
     created_at: datetime
     attempts: List[PatchAttemptSchema] = []
     events: List[JobEventSchema] = []
+    run_history: List[JobRunHistorySchema] = []
 
 
 class MetricsSummary(BaseModel):

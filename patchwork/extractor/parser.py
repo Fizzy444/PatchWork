@@ -27,6 +27,8 @@ class ExtractedErrorContext(BaseModel):
     test_name: Optional[str] = None
     stack_frames: List[CrashLocation] = []
     all_failed_tests: List[str] = []
+    failed_test_files: List[str] = []
+    additional_tracebacks: List[str] = []
 
 
 # Python Traceback Pattern: File "foo.py", line 123, in func
@@ -71,19 +73,23 @@ def extract_stack_trace(raw_log: str) -> Optional[ExtractedErrorContext]:
     # 1. Collect all summary failed tests
     summary_map = {}
     all_failed_tests: List[str] = []
+    failed_test_files: List[str] = []
     for m in PYTEST_FAILED_SUMMARY_REGEX.finditer(cleaned):
         t_name = m.group("test")
         t_file = m.group("file")
         summary_map[t_name] = t_file
         all_failed_tests.append(f"{t_file}::{t_name}")
         all_failed_tests.append(t_name)
+        if t_file not in failed_test_files:
+            failed_test_files.append(t_file)
 
     # 2. Check for Pytest Failure Blocks (e.g. __________________ test_name ___________________)
     block_pattern = re.compile(r'_{3,}\s*([a-zA-Z0-9_\[\]\-\.:]+)\s*_{3,}\n(.*?)(?=\n_{3,}|\n={3,}|\Z)', re.DOTALL)
     blocks = block_pattern.findall(cleaned)
 
     if blocks:
-        candidate_contexts = []
+        app_contexts: List[ExtractedErrorContext] = []
+        candidate_contexts: List[ExtractedErrorContext] = []
         for test_id, block_text in blocks:
             test_id = test_id.strip()
             frames: List[CrashLocation] = []
@@ -117,6 +123,8 @@ def extract_stack_trace(raw_log: str) -> Optional[ExtractedErrorContext]:
                 test_frames = [f for f in frames if f.is_test_file]
                 if test_frames:
                     test_file = test_frames[0].file_path
+            if test_file and test_file not in failed_test_files:
+                failed_test_files.append(test_file)
 
             app_frames = [f for f in frames if not f.is_test_file]
             target_frame = app_frames[-1] if app_frames else (frames[-1] if frames else None)
@@ -132,15 +140,35 @@ def extract_stack_trace(raw_log: str) -> Optional[ExtractedErrorContext]:
                     test_file=test_file,
                     test_name=test_id,
                     stack_frames=frames,
-                    all_failed_tests=all_failed_tests
+                    all_failed_tests=all_failed_tests,
+                    failed_test_files=failed_test_files,
                 )
                 if app_frames:
-                    # Prioritize the failure block that directly caused application code to crash
-                    return ctx
-                candidate_contexts.append(ctx)
+                    app_contexts.append(ctx)
+                else:
+                    candidate_contexts.append(ctx)
 
-        if candidate_contexts:
-            return candidate_contexts[0]
+        ordered_contexts = app_contexts + candidate_contexts
+        if ordered_contexts:
+            primary = ordered_contexts[0]
+            seen_signatures = {(primary.error_type, primary.failing_file, primary.failing_line)}
+            additional_blocks: List[str] = []
+            for other in ordered_contexts[1:]:
+                sig = (other.error_type, other.failing_file, other.failing_line)
+                if sig in seen_signatures:
+                    continue
+                seen_signatures.add(sig)
+                header = f"--- {other.test_file or 'test'}::{other.test_name or 'unknown'} ({other.error_type}) ---"
+                additional_blocks.append(f"{header}\n{other.isolated_traceback}")
+
+            if additional_blocks:
+                primary.additional_tracebacks = additional_blocks
+                extra_text = "\n\n".join(additional_blocks)[:3500]
+                primary.isolated_traceback = (
+                    f"{primary.isolated_traceback}\n\n"
+                    f"=== Additional Distinct Failures in CI Run ===\n{extra_text}"
+                )
+            return primary
 
     # Fallback: global traceback section or generic exception search
     traceback_slice = ""
@@ -246,5 +274,6 @@ def extract_stack_trace(raw_log: str) -> Optional[ExtractedErrorContext]:
         test_file=fallback_test_file,
         test_name=fallback_test_name,
         stack_frames=frames,
-        all_failed_tests=all_failed_tests
+        all_failed_tests=all_failed_tests,
+        failed_test_files=failed_test_files,
     )

@@ -14,11 +14,13 @@ from patchwork.models import (
     HealingJobRecord,
     PatchAttemptRecord,
     JobEventRecord,
+    JobRunHistoryRecord,
     JobStatus,
     MetricsSummary,
     JobResponse,
     PatchAttemptSchema,
     JobEventSchema,
+    JobRunHistorySchema,
     TrackedRepositoryRecord,
 )
 
@@ -192,6 +194,7 @@ async def update_job_status(
             "pull_request_url": job.pull_request_url,
             "pull_request_number": job.pull_request_number,
             "guardrail_violation": job.guardrail_violation,
+            "tokens_used": job.tokens_used,
             "duration_seconds": round(job.duration_seconds or 0.0, 2),
             "attempts_count": job.attempts_count,
         }
@@ -400,6 +403,38 @@ async def rerun_job(job_id: str) -> Optional[HealingJobRecord]:
         if not job:
             return None
 
+        # Archive previous run snapshot into job_run_history before resetting
+        has_previous_data = (
+            job.status != JobStatus.QUEUED.value
+            or job.failing_file is not None
+            or job.root_cause is not None
+            or job.error_summary is not None
+            or job.attempts_count > 0
+        )
+        if has_previous_data:
+            existing_count = await session.scalar(
+                select(func.count(JobRunHistoryRecord.id)).where(JobRunHistoryRecord.job_id == job_id)
+            ) or 0
+            session.add(
+                JobRunHistoryRecord(
+                    job_id=job_id,
+                    run_number=int(existing_count) + 1,
+                    status=job.status,
+                    failing_file=job.failing_file,
+                    failing_line=job.failing_line,
+                    error_summary=job.error_summary,
+                    root_cause=job.root_cause,
+                    diff_patch=job.diff_patch,
+                    attempts_count=job.attempts_count,
+                    tokens_used=job.tokens_used,
+                    duration_seconds=job.duration_seconds,
+                    pull_request_url=job.pull_request_url,
+                    pull_request_number=job.pull_request_number,
+                    guardrail_violation=job.guardrail_violation,
+                    archived_at=datetime.utcnow(),
+                )
+            )
+
         # Reset fields
         job.status = JobStatus.QUEUED.value
         job.failing_file = None
@@ -408,6 +443,7 @@ async def rerun_job(job_id: str) -> Optional[HealingJobRecord]:
         job.root_cause = None
         job.diff_patch = None
         job.attempts_count = 0
+        job.tokens_used = 0
         job.pull_request_url = None
         job.pull_request_number = None
         job.pr_merged = False
@@ -433,17 +469,23 @@ async def rerun_job(job_id: str) -> Optional[HealingJobRecord]:
         message=f"Manual re-run requested by user for {job.repo_name} run #{job.run_id}."
     )
 
-    # Broadcast updated status
+    # Broadcast updated status (including cleared fields so UI resets cleanly)
     await event_broadcaster.broadcast(
         "job_status",
         {
             "id": job.id,
             "status": JobStatus.QUEUED.value,
+            "failing_file": None,
+            "failing_line": None,
+            "error_summary": None,
+            "root_cause": None,
+            "diff_patch": None,
+            "guardrail_violation": None,
             "attempts_count": 0,
+            "tokens_used": 0,
             "duration_seconds": 0.0,
             "pull_request_url": None,
-            "diff_patch": None,
-            "root_cause": None,
+            "pull_request_number": None,
         }
     )
 
@@ -519,6 +561,7 @@ def _record_to_response(
     record: HealingJobRecord,
     attempts: Optional[List[PatchAttemptRecord]] = None,
     events: Optional[List[JobEventRecord]] = None,
+    run_history: Optional[List[JobRunHistoryRecord]] = None,
 ) -> JobResponse:
     """Serialize a job row (and optional attempts and events) for API and page rendering."""
     return JobResponse(
@@ -564,6 +607,27 @@ def _record_to_response(
                 created_at=e.created_at,
             )
             for e in (events or [])
+        ],
+        run_history=[
+            JobRunHistorySchema(
+                id=h.id,
+                job_id=h.job_id,
+                run_number=h.run_number,
+                status=h.status,
+                failing_file=h.failing_file,
+                failing_line=h.failing_line,
+                error_summary=h.error_summary,
+                root_cause=h.root_cause,
+                diff_patch=h.diff_patch,
+                attempts_count=h.attempts_count,
+                tokens_used=h.tokens_used,
+                duration_seconds=round(h.duration_seconds or 0.0, 2),
+                pull_request_url=h.pull_request_url,
+                pull_request_number=h.pull_request_number,
+                guardrail_violation=h.guardrail_violation,
+                archived_at=h.archived_at,
+            )
+            for h in (run_history or [])
         ],
     )
 
@@ -630,7 +694,14 @@ async def get_job(job_id: str) -> Optional[JobResponse]:
         )
         events = events_result.scalars().all()
 
-        return _record_to_response(record, attempts, events)
+        history_result = await session.execute(
+            select(JobRunHistoryRecord)
+            .where(JobRunHistoryRecord.job_id == job_id)
+            .order_by(JobRunHistoryRecord.run_number.desc())
+        )
+        run_history = history_result.scalars().all()
+
+        return _record_to_response(record, attempts, events, run_history)
 
 
 async def get_status_counts() -> Dict[str, int]:

@@ -15,10 +15,12 @@ import logging
 import os
 import re
 import secrets
-from datetime import datetime, timedelta
-from typing import Optional, Tuple
+import time
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from typing import Dict, List, Optional, Tuple
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
 
 from patchwork.config import settings
 from patchwork.database import async_session
@@ -32,6 +34,32 @@ REVEAL_MINUTES = 5
 REGISTRATION_CLOSED_MESSAGE = "Registration is closed. Ask the administrator for access."
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_AUTH_FAILURES: Dict[str, List[float]] = defaultdict(list)
+_AUTH_MAX_FAILURES = 10
+_AUTH_WINDOW_SECONDS = 300
+
+
+def is_rate_limited(bucket_key: str) -> bool:
+    """Return True if too many failed auth attempts occurred in the recent window."""
+    now = time.monotonic()
+    recent = [ts for ts in _AUTH_FAILURES.get(bucket_key, []) if now - ts < _AUTH_WINDOW_SECONDS]
+    _AUTH_FAILURES[bucket_key] = recent
+    return len(recent) >= _AUTH_MAX_FAILURES
+
+
+def record_auth_failure(bucket_key: str) -> None:
+    now = time.monotonic()
+    recent = [ts for ts in _AUTH_FAILURES.get(bucket_key, []) if now - ts < _AUTH_WINDOW_SECONDS]
+    recent.append(now)
+    _AUTH_FAILURES[bucket_key] = recent
+
+
+def clear_auth_failures(bucket_key: str) -> None:
+    _AUTH_FAILURES.pop(bucket_key, None)
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def hash_password(password: str) -> str:
@@ -135,14 +163,16 @@ async def authenticate(identifier: str, password: str) -> Optional[UserRecord]:
 
 
 async def create_session(user_id: int) -> str:
-    """Start a new login session and return its cookie token."""
+    """Start a new login session, prune expired sessions, and return its cookie token."""
+    now = _utcnow()
     token = secrets.token_urlsafe(32)
     session_record = UserSessionRecord(
         token=token,
         user_id=user_id,
-        expires_at=datetime.utcnow() + timedelta(days=SESSION_DAYS),
+        expires_at=now + timedelta(days=SESSION_DAYS),
     )
     async with async_session() as session:
+        await session.execute(delete(UserSessionRecord).where(UserSessionRecord.expires_at <= now))
         session.add(session_record)
         await session.commit()
     return token
@@ -164,7 +194,7 @@ async def get_session_user(token: Optional[str]) -> Tuple[Optional[UserRecord], 
     if not token:
         return None, False
 
-    now = datetime.utcnow()
+    now = _utcnow()
     async with async_session() as session:
         result = await session.execute(
             select(UserSessionRecord).where(UserSessionRecord.token == token)
@@ -188,7 +218,7 @@ async def set_reveal(token: Optional[str], enabled: bool) -> None:
         if not record:
             return
         record.revealed_until = (
-            datetime.utcnow() + timedelta(minutes=REVEAL_MINUTES) if enabled else None
+            _utcnow() + timedelta(minutes=REVEAL_MINUTES) if enabled else None
         )
         await session.commit()
 

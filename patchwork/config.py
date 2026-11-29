@@ -20,6 +20,11 @@ class Settings(BaseSettings):
     DEBUG: bool = False
     APP_NAME: str = "Patchwork Self-Healing CI"
     ALLOW_REGISTRATION: bool = False
+    ALLOWED_ORIGINS: List[str] = []
+    PATCHWORK_MASTER_KEY: str = Field(
+        default="",
+        description="Optional Fernet key for encrypting stored secrets in SQLite.",
+    )
     PUBLIC_WEBHOOK_URL: str = Field(
         default="",
         description="Full public webhook URL shown in Settings (tunnel or smee.io channel).",
@@ -28,15 +33,16 @@ class Settings(BaseSettings):
     # GitHub App credentials
     GITHUB_APP_ID: str = Field(default="", description="GitHub App ID")
     GITHUB_PRIVATE_KEY: str = Field(default="", description="RSA private key string or path")
-    GITHUB_WEBHOOK_SECRET: str = Field(default="patchwork_secret_token", description="Webhook HMAC secret")
+    GITHUB_WEBHOOK_SECRET: str = Field(default="", description="Webhook HMAC secret")
     GITHUB_TOKEN: str = Field(default="", description="Optional fallback PAT for development/testing")
 
     # LLM Settings
-    LLM_PROVIDER: str = Field(default="gemini", description="'gemini', 'anthropic', 'openai', or 'mock'")
+    LLM_PROVIDER: str = Field(default="gemini", description="'gemini', 'anthropic', 'openai', 'ollama', or 'mock'")
     GEMINI_API_KEY: str = Field(default="", description="Google Gemini API key")
     ANTHROPIC_API_KEY: str = Field(default="", description="Anthropic Claude API key")
     OPENAI_API_KEY: str = Field(default="", description="OpenAI API key")
-    LLM_MODEL: str = Field(default="gemini-2.5-flash", description="Model name")
+    OLLAMA_BASE_URL: str = Field(default="http://localhost:11434", description="Local Ollama server base URL")
+    LLM_MODEL: str = Field(default="", description="Model name")
 
     # Queue & Persistence
     REDIS_URL: str = "memory"
@@ -50,7 +56,7 @@ class Settings(BaseSettings):
     USE_DOCKER_SANDBOX: bool = True      # Falls back to isolated subprocess if Docker daemon inactive
 
     # Industry-Grade Guardrails (Section 4)
-    MAX_RETRY_ATTEMPTS: int = 3
+    MAX_RETRY_ATTEMPTS: int = 5
     MAX_DIFF_LINES: int = 30            # Diff size limiter
     LOOP_PREVENTION_PREFIX: str = "ai-fix/"
     PROTECTED_PATHS: List[str] = [

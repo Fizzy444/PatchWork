@@ -5,6 +5,7 @@ Core Industry-Grade Guardrails.
 3. Diff Size Limiter
 """
 
+import posixpath
 import re
 from typing import Tuple, List, Optional
 from pydantic import BaseModel
@@ -47,12 +48,15 @@ def is_protected_file(file_path: str, protected_paths: Optional[List[str]] = Non
     """
     Guardrail 1: The "Never Touch Tests" Rule
     Forbids the agent from modifying any file inside /tests, test_*.py, *_test.py,
-    or .github/workflows directory.
+    conftest.py, packaging configs, or .github/workflows directory.
     """
     if not file_path:
         return False
 
-    normalized = file_path.replace("\\", "/").strip().lower()
+    normalized = posixpath.normpath(file_path.replace("\\", "/").strip()).lower()
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    normalized = normalized.lstrip("/")
     rules = protected_paths or settings.PROTECTED_PATHS
 
     for rule in rules:
@@ -60,9 +64,16 @@ def is_protected_file(file_path: str, protected_paths: Optional[List[str]] = Non
         if rule_norm in normalized:
             return True
 
-    # Explicit filename checks
+    # Explicit filename checks (tests, pytest fixtures, CI/build config)
     filename = normalized.split("/")[-1]
-    if filename.startswith("test_") or filename.endswith("_test.py") or filename.endswith(".spec.ts") or filename.endswith(".test.ts"):
+    if (
+        filename.startswith("test_")
+        or filename.endswith("_test.py")
+        or filename.endswith(".spec.ts")
+        or filename.endswith(".test.ts")
+        or filename in ("conftest.py", "pyproject.toml", "setup.py", "setup.cfg")
+        or normalized.startswith(".github/")
+    ):
         return True
 
     return False
@@ -85,11 +96,14 @@ def count_diff_lines(diff_content: str) -> Tuple[int, int]:
     return added, deleted
 
 
-def check_diff_size_limit(diff_content: str, max_allowed_lines: int = settings.MAX_DIFF_LINES) -> Tuple[bool, int, str]:
+def check_diff_size_limit(diff_content: str, max_allowed_lines: Optional[int] = None) -> Tuple[bool, int, str]:
     """
     Guardrail 4: Diff Size Limiter
     Reject any AI patch that alters more than ~30 lines of code.
     """
+    if max_allowed_lines is None:
+        max_allowed_lines = settings.MAX_DIFF_LINES
+
     added, deleted = count_diff_lines(diff_content)
     total_altered = added + deleted
 

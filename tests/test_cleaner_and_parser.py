@@ -87,3 +87,7 @@ def test_extract_stack_trace_multi_failure_prioritizes_app_crash():
     assert context.error_type == "TypeError"
     assert "test_assertion_only" in context.all_failed_tests
     assert "test_app_crash" in context.all_failed_tests
+    assert "tests/test_coupon.py" in context.failed_test_files
+    assert "tests/test_checkout.py" in context.failed_test_files
+    assert "test_assertion_only" in context.isolated_traceback
+    assert len(context.additional_tracebacks) == 1

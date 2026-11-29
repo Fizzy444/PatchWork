@@ -8,11 +8,14 @@ precedence over ``.env`` and survive restarts.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlparse
 
+from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy import select
 
 from patchwork.config import settings
@@ -107,14 +110,21 @@ SETTING_GROUPS: Tuple[SettingGroup, ...] = (
                     ("gemini", "Google Gemini"),
                     ("anthropic", "Anthropic Claude"),
                     ("openai", "OpenAI"),
+                    ("ollama", "Ollama (Local)"),
                     ("mock", "Mock (no API calls)"),
                 ),
             ),
             SettingField(
                 key="LLM_MODEL",
                 label="Model",
-                placeholder="gemini-2.5-flash, claude-3-5-sonnet-20241022, or gpt-4o",
-                help="Model name passed to the selected provider.",
+                placeholder="qwen2.5-coder:7b, llama3.1, claude-3-5-sonnet-20241022, or gpt-4o",
+                help="Model name passed to the selected provider (or local Ollama model tag).",
+            ),
+            SettingField(
+                key="OLLAMA_BASE_URL",
+                label="Ollama base URL",
+                placeholder="http://localhost:11434",
+                help="Base URL of your local Ollama server when using Ollama.",
             ),
             SettingField(
                 key="GEMINI_API_KEY",
@@ -273,9 +283,33 @@ def _parse(field: SettingField, raw: str) -> Tuple[Any, Optional[str]]:
             return None, f"Must be at most {field.maximum:g}."
         return number, None
 
-    if field.key == "PUBLIC_WEBHOOK_URL" and raw:
-        if not re.match(r"^https?://", raw):
+    if field.key == "OLLAMA_BASE_URL" and raw:
+        try:
+            parsed = urlparse(raw)
+        except Exception:
+            return None, "Enter a valid http:// or https:// URL."
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
             return None, "Enter a full http:// or https:// URL."
+        return raw.rstrip("/"), None
+
+    if field.key == "PUBLIC_WEBHOOK_URL" and raw:
+        try:
+            parsed = urlparse(raw)
+        except Exception:
+            return None, "Enter a valid http:// or https:// URL."
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            return None, "Enter a full http:// or https:// URL."
+        if parsed.username or parsed.password:
+            return None, "Webhook URL must not include embedded credentials."
+        host = parsed.hostname.lower()
+        if host == "smee.io" and parsed.scheme.lower() != "https":
+            return None, "Smee webhook URLs must use https://."
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+                return None, "Webhook URL cannot target link-local or reserved IP addresses."
+        except ValueError:
+            pass
         return raw.rstrip("/"), None
 
     if field.key == "GITHUB_APP_ID" and raw and not raw.isdigit():
@@ -287,12 +321,54 @@ def _parse(field: SettingField, raw: str) -> Tuple[Any, Optional[str]]:
     return raw, None
 
 
-def _serialize(value: Any) -> str:
+_ENC_PREFIX = "enc:v1:"
+
+
+def _get_fernet() -> Optional[Fernet]:
+    key = (getattr(settings, "PATCHWORK_MASTER_KEY", "") or "").strip()
+    if not key:
+        return None
+    try:
+        return Fernet(key.encode("utf-8"))
+    except Exception:
+        logger.warning("PATCHWORK_MASTER_KEY is invalid; stored secrets will not be encrypted.")
+        return None
+
+
+def _encrypt_secret_if_configured(field: SettingField, raw_value: str) -> str:
+    if field.kind != "secret" or not raw_value:
+        return raw_value
+    fernet = _get_fernet()
+    if not fernet:
+        return raw_value
+    return _ENC_PREFIX + fernet.encrypt(raw_value.encode("utf-8")).decode("utf-8")
+
+
+def _decrypt_secret_if_needed(field: SettingField, stored_value: str) -> str:
+    if field.kind != "secret" or not stored_value.startswith(_ENC_PREFIX):
+        return stored_value
+    fernet = _get_fernet()
+    if not fernet:
+        logger.warning("Encrypted setting %s cannot be decrypted without PATCHWORK_MASTER_KEY.", field.key)
+        return ""
+    token = stored_value[len(_ENC_PREFIX):].encode("utf-8")
+    try:
+        return fernet.decrypt(token).decode("utf-8")
+    except InvalidToken:
+        logger.warning("Could not decrypt stored setting %s with current PATCHWORK_MASTER_KEY.", field.key)
+        return ""
+
+
+def _serialize(value: Any, field: Optional[SettingField] = None) -> str:
     if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, (list, tuple)):
-        return "\n".join(str(item) for item in value)
-    return "" if value is None else str(value)
+        serialized = "true" if value else "false"
+    elif isinstance(value, (list, tuple)):
+        serialized = "\n".join(str(item) for item in value)
+    else:
+        serialized = "" if value is None else str(value)
+    if field is not None:
+        return _encrypt_secret_if_configured(field, serialized)
+    return serialized
 
 
 def _apply(updates: Dict[str, Any]) -> None:
@@ -314,7 +390,8 @@ async def load_and_apply() -> None:
         field = FIELD_BY_KEY.get(record.key)
         if not field:
             continue
-        value, error = _parse(field, record.value)
+        raw_val = _decrypt_secret_if_needed(field, record.value)
+        value, error = _parse(field, raw_val)
         if error:
             logger.warning("Ignoring saved setting %s: %s", record.key, error)
             continue
@@ -361,11 +438,13 @@ async def save_form(form: Any) -> Dict[str, str]:
 
     async with async_session() as session:
         for key, value in updates.items():
+            field = FIELD_BY_KEY.get(key)
+            serialized = _serialize(value, field=field)
             record = await session.get(SettingRecord, key)
             if record is None:
-                session.add(SettingRecord(key=key, value=_serialize(value)))
+                session.add(SettingRecord(key=key, value=serialized))
             else:
-                record.value = _serialize(value)
+                record.value = serialized
         await session.commit()
 
     _apply(updates)

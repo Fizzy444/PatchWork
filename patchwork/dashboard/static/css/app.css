@@ -299,9 +299,22 @@ p {
   color: var(--header-muted);
   font-size: 14px;
   font-weight: 500;
+  line-height: 1;
   white-space: nowrap;
   text-decoration: none;
   transition: color 0.12s ease, background-color 0.12s ease;
+}
+
+.AppHeader-navItem .octicon {
+  display: block;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+
+.AppHeader-navItem span {
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
 }
 
 .AppHeader-navItem:hover {
@@ -318,7 +331,7 @@ p {
 .AppHeader-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   flex-shrink: 0;
 }
 
@@ -326,25 +339,35 @@ p {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 32px;
-  color: var(--header-muted);
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: var(--header-fg);
   font-size: 12px;
   font-weight: 500;
+  line-height: 1;
   white-space: nowrap;
 }
 
 .AppHeader-statusText {
-  display: inline;
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
 }
 
 .AppHeader-user {
   display: inline-flex;
   align-items: center;
-  height: 32px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.05);
   color: var(--header-fg);
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 500;
-  margin: 0 4px;
+  line-height: 1;
 }
 
 .AppHeader-logout {
@@ -361,6 +384,18 @@ p {
   align-items: center;
   justify-content: center;
   line-height: 1;
+}
+
+.AppHeader .btn-outline {
+  color: var(--header-fg);
+  border-color: rgba(255, 255, 255, 0.24);
+  background: transparent;
+}
+
+.AppHeader .btn-outline:hover {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.4);
+  color: #ffffff;
 }
 
 .AppHeader-iconButton {

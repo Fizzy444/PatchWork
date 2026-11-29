@@ -2,11 +2,9 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# Install system dependencies
+# Install runtime dependencies only
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl \
     git \
-    build-essential \
     && rm -rf /var/lib/apt/lists/*
 
 # Install python dependencies
@@ -15,8 +13,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy application source
 COPY patchwork/ ./patchwork/
-COPY dummy_repo/ ./dummy_repo/
-COPY scripts/ ./scripts/
+
+# Run as non-root user
+RUN useradd --create-home --shell /bin/sh appuser && chown -R appuser:appuser /app
+USER appuser
 
 EXPOSE 8000
 

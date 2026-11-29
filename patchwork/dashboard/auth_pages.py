@@ -12,10 +12,13 @@ from patchwork.auth import (
     SESSION_COOKIE,
     SESSION_DAYS,
     authenticate,
+    clear_auth_failures,
     create_session,
     create_user,
     delete_session,
+    is_rate_limited,
     is_registration_open,
+    record_auth_failure,
 )
 from patchwork.dashboard.templating import render_page
 
@@ -30,13 +33,14 @@ def _safe_next(value: str) -> str:
     return "/overview"
 
 
-def _session_response(target: str, token: str) -> RedirectResponse:
+def _session_response(request: Request, target: str, token: str) -> RedirectResponse:
     response = RedirectResponse(target, status_code=303)
     response.set_cookie(
         SESSION_COOKIE,
         token,
         max_age=SESSION_DAYS * 24 * 60 * 60,
         httponly=True,
+        secure=(request.url.scheme == "https"),
         samesite="lax",
         path="/",
     )
@@ -71,9 +75,23 @@ async def login_submit(request: Request):
     identifier = str(form.get("username") or "")
     password = str(form.get("password") or "")
     target = _safe_next(str(form.get("next") or ""))
+    client_host = request.client.host if request.client else "unknown"
+    rate_key = f"login:{client_host}:{identifier.strip().lower()}"
+
+    if is_rate_limited(rate_key):
+        return render_page(
+            "login.html",
+            request,
+            active="login",
+            status_code=429,
+            next=target,
+            error="Too many failed sign-in attempts. Please wait a few minutes and try again.",
+            username=identifier,
+        )
 
     user = await authenticate(identifier, password)
     if not user:
+        record_auth_failure(rate_key)
         return render_page(
             "login.html",
             request,
@@ -84,8 +102,9 @@ async def login_submit(request: Request):
             username=identifier,
         )
 
+    clear_auth_failures(rate_key)
     token = await create_session(user.id)
-    return _session_response(target, token)
+    return _session_response(request, target, token)
 
 
 @router.get("/register", response_class=HTMLResponse)
@@ -146,7 +165,7 @@ async def register_submit(request: Request):
         )
 
     token = await create_session(user.id)
-    return _session_response("/overview", token)
+    return _session_response(request, "/overview", token)
 
 
 @router.post("/logout")

@@ -6,6 +6,7 @@ and Pull Request Resolution with full guardrail enforcement.
 
 import time
 import os
+import re
 import logging
 import asyncio
 from typing import Optional, Dict
@@ -156,23 +157,23 @@ class PipelineOrchestrator:
                 )
 
             if not source_code:
-                # Read the working tree when GitHub file access is unavailable.
-                local_dummy = os.path.join(os.getcwd(), failing_file)
-                if os.path.exists(local_dummy):
-                    with open(local_dummy, "r", encoding="utf-8") as f:
-                        source_code = f.read()
-
-            if not source_code:
-                # Default placeholder source for offline mock testing
+                # Only use mock source when running without GitHub credentials; never read arbitrary host files
                 source_code = self._default_mock_source()
 
-            # 3.5 Pro-level AST Extraction: Extract only broken function and module imports
+            # 3.5 Pro-level AST Extraction: Extract broken function & imports, or full file when multiple failures exist
             ast_ctx = ASTContextExtractor.extract_context(
                 source_code=source_code,
                 file_path=failing_file,
                 target_line=failing_line
             )
-            focused_code_context = ast_ctx.get_focused_prompt_context()
+            has_multi_failures = bool(error_context.additional_tracebacks) or len(error_context.all_failed_tests) > 2
+            if has_multi_failures and len(source_code) <= 20000:
+                focused_code_context = (
+                    f"=== File: {failing_file} (Full Source for Multi-Failure Diagnosis) ===\n"
+                    f"{source_code}\n"
+                )
+            else:
+                focused_code_context = ast_ctx.get_focused_prompt_context()
             await record_job_event(
                 job_id=job_id,
                 stage="extracting",
@@ -245,35 +246,57 @@ class PipelineOrchestrator:
             if local_repo_files:
                 repo_files_to_verify = dict(local_repo_files)
             else:
-                repo_files_to_verify = {failing_file: source_code}
-                if error_context.test_file:
-                    remote_test_code = await github_client.get_file_content(
-                        repo_name, error_context.test_file, job_msg.commit_sha, installation_id=installation_id
-                    )
-                    if remote_test_code:
-                        repo_files_to_verify[error_context.test_file] = remote_test_code
+                repo_files_to_verify = await github_client.fetch_repo_files(
+                    repo_name, job_msg.commit_sha, installation_id=installation_id
+                )
+                if repo_files_to_verify:
+                    repo_files_to_verify.setdefault(failing_file, source_code)
+                else:
+                    repo_files_to_verify = {failing_file: source_code}
+                    test_files_to_fetch = list(error_context.failed_test_files)
+                    if error_context.test_file and error_context.test_file not in test_files_to_fetch:
+                        test_files_to_fetch.insert(0, error_context.test_file)
 
-                # Fallback to default mock files if no test file could be fetched
-                if len(repo_files_to_verify) == 1:
-                    repo_files_to_verify = self._build_default_repo_files(failing_file, source_code)
-
-                # Fetch package __init__.py if failing_file is inside a package subdirectory
-                file_dir = os.path.dirname(failing_file).replace("\\", "/")
-                if file_dir:
-                    init_path = f"{file_dir}/__init__.py"
-                    if init_path not in repo_files_to_verify:
-                        remote_init = await github_client.get_file_content(
-                            repo_name, init_path, job_msg.commit_sha, installation_id=installation_id
+                    for tf in test_files_to_fetch:
+                        remote_test_code = await github_client.get_file_content(
+                            repo_name, tf, job_msg.commit_sha, installation_id=installation_id
                         )
-                        if remote_init:
-                            repo_files_to_verify[init_path] = remote_init
+                        if remote_test_code:
+                            repo_files_to_verify[tf] = remote_test_code
 
-            # Target the specific failing test to prevent unrelated pre-existing failures from masking valid fixes
+                    # Fallback to default mock files if no test file could be fetched
+                    if len(repo_files_to_verify) == 1:
+                        repo_files_to_verify = self._build_default_repo_files(failing_file, source_code)
+
+                    # Fetch package __init__.py if failing_file is inside a package subdirectory
+                    file_dir = os.path.dirname(failing_file).replace("\\", "/")
+                    if file_dir:
+                        init_path = f"{file_dir}/__init__.py"
+                        if init_path not in repo_files_to_verify:
+                            remote_init = await github_client.get_file_content(
+                                repo_name, init_path, job_msg.commit_sha, installation_id=installation_id
+                            )
+                            if remote_init:
+                                repo_files_to_verify[init_path] = remote_init
+
+            # Run targeted test file for single-file failures; run full suite when multiple test files fail
+            # so multi-file CI failures are all healed before opening a PR.
             test_cmd = "pytest -v"
-            if error_context.test_file and error_context.test_name:
-                test_cmd = f"pytest -v {error_context.test_file}::{error_context.test_name}"
-            elif error_context.test_file:
-                test_cmd = f"pytest -v {error_context.test_file}"
+            targeted_pre_existing: list[str] = []
+            safe_test_file = self._resolve_repo_test_file(error_context.test_file, repo_files_to_verify)
+            has_multi_file_failures = len(error_context.failed_test_files) > 1
+            if safe_test_file and not has_multi_file_failures:
+                test_cmd = f"pytest -v {safe_test_file}"
+                target_prefix = f"{safe_test_file}::"
+                targeted_file_test_names = {
+                    t.split("::", 1)[1]
+                    for t in error_context.all_failed_tests
+                    if t.startswith(target_prefix)
+                }
+                targeted_pre_existing = [
+                    t for t in error_context.all_failed_tests
+                    if not t.startswith(target_prefix) and t not in targeted_file_test_names
+                ]
 
             verification = await self.verifier.verify_and_heal(
                 job_id=job_id,
@@ -283,7 +306,7 @@ class PipelineOrchestrator:
                 code_context=focused_code_context,
                 test_command=test_cmd,
                 max_attempts=settings.MAX_RETRY_ATTEMPTS,
-                pre_existing_failures=error_context.all_failed_tests
+                pre_existing_failures=targeted_pre_existing
             )
 
             if not verification.success:
@@ -300,6 +323,7 @@ class PipelineOrchestrator:
                     status=final_status,
                     guardrail_violation=verification.guardrail_violated,
                     error_summary=verification.error_reason or "Failed test verification.",
+                    tokens_used=verification.tokens_used or None,
                     duration_seconds=time.time() - start_time
                 )
                 return False
@@ -328,7 +352,10 @@ class PipelineOrchestrator:
                 diff_patch=verified_diff,
                 attempts_count=verification.total_attempts,
                 test_output=verification.test_output,
-                installation_id=installation_id
+                installation_id=installation_id,
+                sandbox_mode=verification.runner_mode,
+                full_suite_passed=verification.full_suite_passed,
+                modified_files=verification.modified_files,
             )
 
             total_duration = time.time() - start_time
@@ -339,7 +366,7 @@ class PipelineOrchestrator:
                 diff_patch=verified_diff,
                 pull_request_url=pr_url,
                 pull_request_number=pr_number,
-                tokens_used=total_tokens,
+                tokens_used=verification.tokens_used or None,
                 duration_seconds=total_duration
             )
 
@@ -400,6 +427,33 @@ def multiply(a: int, b: int) -> int:
 def divide(a: int, b: int) -> int:
     return a / b
 """
+
+    @staticmethod
+    def _resolve_repo_test_file(test_file: Optional[str], repo_files: Dict[str, str]) -> Optional[str]:
+        """Resolve a safe test_file path against repo_files, falling back to None if absent."""
+        if (
+            not test_file
+            or ".." in test_file
+            or not re.fullmatch(r"[A-Za-z0-9_./\-]+", test_file)
+            or not repo_files
+        ):
+            return None
+
+        norm_target = test_file.replace("\\", "/").lstrip("./")
+        norm_map = {k.replace("\\", "/").lstrip("./"): k for k in repo_files}
+        if norm_target in norm_map:
+            return norm_map[norm_target]
+
+        suffix_matches = [v for k, v in norm_map.items() if k.endswith(f"/{norm_target}")]
+        if len(suffix_matches) == 1:
+            return suffix_matches[0]
+
+        base_name = os.path.basename(norm_target)
+        base_matches = [v for k, v in norm_map.items() if os.path.basename(k) == base_name]
+        if len(base_matches) == 1:
+            return base_matches[0]
+
+        return None
 
     def _build_default_repo_files(self, failing_file: str, source_code: str) -> Dict[str, str]:
         """Provides default test and source files for sandbox verification."""

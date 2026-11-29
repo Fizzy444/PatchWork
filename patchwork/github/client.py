@@ -5,6 +5,8 @@ branch creation, commits, and Pull Request generation.
 """
 
 import os
+import io
+import tarfile
 import time
 import base64
 import logging
@@ -19,9 +21,33 @@ logger = logging.getLogger("patchwork.github")
 
 class GitHubClient:
     def __init__(self):
-        self.app_id = settings.GITHUB_APP_ID
-        self.private_key = settings.GITHUB_PRIVATE_KEY
-        self.token = settings.GITHUB_TOKEN
+        self._app_id_override: Optional[str] = None
+        self._private_key_override: Optional[str] = None
+        self._token_override: Optional[str] = None
+
+    @property
+    def app_id(self) -> str:
+        return settings.GITHUB_APP_ID if self._app_id_override is None else self._app_id_override
+
+    @app_id.setter
+    def app_id(self, value: str) -> None:
+        self._app_id_override = value
+
+    @property
+    def private_key(self) -> str:
+        return settings.GITHUB_PRIVATE_KEY if self._private_key_override is None else self._private_key_override
+
+    @private_key.setter
+    def private_key(self, value: str) -> None:
+        self._private_key_override = value
+
+    @property
+    def token(self) -> str:
+        return settings.GITHUB_TOKEN if self._token_override is None else self._token_override
+
+    @token.setter
+    def token(self, value: str) -> None:
+        self._token_override = value
 
     def _generate_app_jwt(self) -> Optional[str]:
         """Generates RS256 JWT for GitHub App authentication."""
@@ -95,7 +121,7 @@ class GitHubClient:
         }
 
         try:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=45.0) as client:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as client:
                 resp = await client.get(url, headers=headers)
                 if resp.status_code == 200:
                     if resp.content.startswith(b"PK"):
@@ -104,19 +130,25 @@ class GitHubClient:
                         try:
                             zf = zipfile.ZipFile(io.BytesIO(resp.content))
                             logs_text = []
-                            for name in sorted(zf.namelist()):
-                                if name.endswith(".txt"):
-                                    logs_text.append(zf.read(name).decode("utf-8", errors="replace"))
+                            total_uncompressed = 0
+                            max_uncompressed = 20 * 1024 * 1024  # 20 MiB zip-bomb guard
+                            for info in sorted(zf.infolist(), key=lambda i: i.filename):
+                                if info.filename.endswith(".txt"):
+                                    if info.file_size > max_uncompressed or total_uncompressed + info.file_size > max_uncompressed:
+                                        logger.warning("Truncated CI log zip extraction after reaching 20 MiB limit.")
+                                        break
+                                    chunk = zf.read(info.filename)
+                                    total_uncompressed += len(chunk)
+                                    logs_text.append(chunk.decode("utf-8", errors="replace"))
                             if logs_text:
                                 return "\n".join(logs_text)
                         except Exception as e:
                             logger.error(f"Failed to decompress log archive: {e}")
                     return resp.text
-                logger.warning(f"Failed to fetch real logs ({resp.status_code}). Using mock fallback.")
-                return self._get_mock_failure_log()
+                raise RuntimeError(f"GitHub workflow logs request failed (HTTP {resp.status_code}).")
         except Exception as e:
-            logger.warning(f"Error connecting to GitHub for workflow logs ({e}). Using fallback failure log.")
-            return self._get_mock_failure_log()
+            logger.error(f"Error connecting to GitHub for workflow logs ({type(e).__name__}: {e}).")
+            raise RuntimeError(f"Failed to fetch GitHub workflow logs ({type(e).__name__}): {e}") from e
 
     async def trigger_workflow_rerun(self, repo_name: str, run_id: int, installation_id: Optional[int] = None) -> bool:
         """
@@ -161,6 +193,76 @@ class GitHubClient:
             logger.warning(f"Error fetching file content '{file_path}' from GitHub: {e}")
         return None
 
+    async def fetch_repo_files(
+        self,
+        repo_name: str,
+        ref: str,
+        installation_id: Optional[int] = None,
+        max_total_bytes: int = 20 * 1024 * 1024,
+        max_file_bytes: int = 512 * 1024,
+    ) -> Dict[str, str]:
+        """Download repository text files at a given git ref in a single tarball request."""
+        token = await self.get_effective_token(installation_id)
+        if not token:
+            return {}
+
+        url = f"https://api.github.com/repos/{repo_name}/tarball/{ref}"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+        }
+        try:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as client:
+                resp = await client.get(url, headers=headers)
+                if resp.status_code != 200:
+                    logger.warning("Failed to fetch repo tarball for %s (HTTP %d)", repo_name, resp.status_code)
+                    return {}
+                return self._extract_repo_tarball(
+                    resp.content,
+                    max_total_bytes=max_total_bytes,
+                    max_file_bytes=max_file_bytes,
+                )
+        except Exception as e:
+            logger.warning(f"Error fetching repo tarball for '{repo_name}': {e}")
+            return {}
+
+    @staticmethod
+    def _extract_repo_tarball(
+        raw_tar_gz: bytes,
+        max_total_bytes: int = 20 * 1024 * 1024,
+        max_file_bytes: int = 512 * 1024,
+    ) -> Dict[str, str]:
+        """Safely extract text files from a GitHub tarball without symlinks or path traversal."""
+        files: Dict[str, str] = {}
+        total_bytes = 0
+        with tarfile.open(fileobj=io.BytesIO(raw_tar_gz), mode="r:gz") as tf:
+            for member in tf.getmembers():
+                if not member.isfile() or member.issym() or member.islnk():
+                    continue
+                if member.size <= 0 or member.size > max_file_bytes:
+                    continue
+                if total_bytes + member.size > max_total_bytes:
+                    logger.warning("Truncated repo tarball extraction at %d bytes limit.", max_total_bytes)
+                    break
+
+                # Strip GitHub's top-level '<owner>-<repo>-<sha>/' directory
+                parts = member.name.replace("\\", "/").lstrip("./").split("/", 1)
+                if len(parts) < 2 or not parts[1]:
+                    continue
+                rel_path = parts[1]
+                if rel_path.startswith("/") or ".." in rel_path.split("/"):
+                    continue
+
+                extracted = tf.extractfile(member)
+                if not extracted:
+                    continue
+                raw = extracted.read(max_file_bytes + 1)
+                if len(raw) > max_file_bytes or b"\x00" in raw:
+                    continue
+                total_bytes += len(raw)
+                files[rel_path] = raw.decode("utf-8", errors="replace")
+        return files
+
     async def open_remediation_pr(
         self,
         repo_name: str,
@@ -172,7 +274,10 @@ class GitHubClient:
         diff_patch: str,
         attempts_count: int,
         test_output: str,
-        installation_id: Optional[int] = None
+        installation_id: Optional[int] = None,
+        sandbox_mode: str = "Ephemeral Sandbox",
+        full_suite_passed: bool = True,
+        modified_files: Optional[Dict[str, str]] = None,
     ) -> Tuple[str, int]:
         """
         Creates branch ai-fix/run-{run_id}, commits patched code, and opens a Pull Request.
@@ -180,10 +285,16 @@ class GitHubClient:
         """
         fix_branch = f"{settings.LOOP_PREVENTION_PREFIX}run-{run_id}"
         pr_title = f"[Patchwork] Fix CI failure in {failing_file} (Run #{run_id})"
+        verification_note = (
+            f"Passed full pytest suite inside {sandbox_mode}."
+            if full_suite_passed
+            else f"Passed targeted pytest suite inside {sandbox_mode} (unrelated pre-existing failures in other files unchanged)."
+        )
+        output_excerpt = test_output[-1500:] if len(test_output) > 1500 else test_output
 
         pr_body = f"""## 🩹 Patchwork Autonomous CI Healing Report
 
-**Status:** ✅ Verified in Ephemeral Sandbox Container
+**Status:** ✅ Verified in {sandbox_mode}
 **Failed Workflow Run:** `#{run_id}`
 **Target File:** `{failing_file}`
 **Self-Correction Attempts:** `{attempts_count}/{settings.MAX_RETRY_ATTEMPTS}`
@@ -199,7 +310,7 @@ class GitHubClient:
 - [x] **Never Touch Tests:** Verified no modifications to test suites or CI workflows.
 - [x] **Infinite Loop Prevention:** Targeted against branch `{base_branch}`; branch tagged `{fix_branch}`.
 - [x] **Diff Size Limiter:** Verified patch is surgical (< {settings.MAX_DIFF_LINES} lines altered).
-- [x] **Sandboxed Verification:** Passed clean pytest run inside ephemeral Docker container.
+- [x] **Sandboxed Verification:** {verification_note}
 
 ---
 
@@ -212,7 +323,7 @@ class GitHubClient:
 
 ### 🧪 Sandbox Verification Output Proof
 ```text
-{test_output[:1000]}
+{output_excerpt}
 ```
 
 *Automated by Patchwork Autonomous CI Self-Healing Engine.*
@@ -237,41 +348,59 @@ class GitHubClient:
                 headers=headers
             )
             if ref_resp.status_code != 200:
-                raise RuntimeError(f"Could not fetch ref for {base_branch}: {ref_resp.text}")
+                logger.error("Failed to fetch ref for %s (HTTP %d)", base_branch, ref_resp.status_code)
+                raise RuntimeError(f"Could not fetch ref for {base_branch} (HTTP {ref_resp.status_code})")
 
             base_sha = ref_resp.json()["object"]["sha"]
 
-            # 2. Create new branch ai-fix/run-{run_id}
+            # 2. Create new branch ai-fix/run-{run_id} (or update if it already exists)
             create_ref_resp = await client.post(
                 f"https://api.github.com/repos/{repo_name}/git/refs",
                 headers=headers,
                 json={"ref": f"refs/heads/{fix_branch}", "sha": base_sha}
             )
+            if create_ref_resp.status_code == 422:
+                # Branch already exists (e.g. from a manual re-run); force-reset it to base_sha
+                patch_ref_resp = await client.patch(
+                    f"https://api.github.com/repos/{repo_name}/git/refs/heads/{fix_branch}",
+                    headers=headers,
+                    json={"sha": base_sha, "force": True}
+                )
+                if patch_ref_resp.status_code not in (200, 201):
+                    logger.error("Failed updating branch %s (HTTP %d)", fix_branch, patch_ref_resp.status_code)
+                    raise RuntimeError(f"Could not update existing branch {fix_branch} (HTTP {patch_ref_resp.status_code})")
+            elif create_ref_resp.status_code not in (200, 201):
+                logger.error("Failed creating branch %s (HTTP %d)", fix_branch, create_ref_resp.status_code)
+                raise RuntimeError(f"Could not create branch {fix_branch} (HTTP {create_ref_resp.status_code})")
 
-            # 3. Get existing file SHA on fix branch to update it
-            file_resp = await client.get(
-                f"https://api.github.com/repos/{repo_name}/contents/{failing_file}?ref={fix_branch}",
-                headers=headers
-            )
-            file_sha = file_resp.json().get("sha") if file_resp.status_code == 200 else None
+            # 3-4. Commit updated file(s)
+            files_to_commit = modified_files if modified_files else {failing_file: patched_code}
+            for commit_path, commit_content in files_to_commit.items():
+                file_resp = await client.get(
+                    f"https://api.github.com/repos/{repo_name}/contents/{commit_path}?ref={fix_branch}",
+                    headers=headers
+                )
+                file_sha = file_resp.json().get("sha") if file_resp.status_code == 200 else None
 
-            # 4. Commit updated file
-            encoded_content = base64.b64encode(patched_code.encode("utf-8")).decode("utf-8")
-            commit_payload = {
-                "message": f"fix({failing_file}): auto-patch bug from CI run #{run_id}",
-                "content": encoded_content,
-                "branch": fix_branch
-            }
-            if file_sha:
-                commit_payload["sha"] = file_sha
+                encoded_content = base64.b64encode(commit_content.encode("utf-8")).decode("utf-8")
+                commit_payload = {
+                    "message": f"fix({commit_path}): auto-patch bug from CI run #{run_id}",
+                    "content": encoded_content,
+                    "branch": fix_branch
+                }
+                if file_sha:
+                    commit_payload["sha"] = file_sha
 
-            await client.put(
-                f"https://api.github.com/repos/{repo_name}/contents/{failing_file}",
-                headers=headers,
-                json=commit_payload
-            )
+                put_resp = await client.put(
+                    f"https://api.github.com/repos/{repo_name}/contents/{commit_path}",
+                    headers=headers,
+                    json=commit_payload
+                )
+                if put_resp.status_code not in (200, 201):
+                    logger.error("Failed committing patch to %s (HTTP %d)", fix_branch, put_resp.status_code)
+                    raise RuntimeError(f"Failed to commit patch to {fix_branch} (HTTP {put_resp.status_code})")
 
-            # 5. Open Pull Request
+            # 5. Open Pull Request (or return existing open PR for this branch)
             pr_resp = await client.post(
                 f"https://api.github.com/repos/{repo_name}/pulls",
                 headers=headers,
@@ -287,7 +416,27 @@ class GitHubClient:
                 pr_data = pr_resp.json()
                 return pr_data["html_url"], pr_data["number"]
 
-            raise RuntimeError(f"Failed to create PR: {pr_resp.text}")
+            if pr_resp.status_code == 422:
+                owner = repo_name.split("/")[0]
+                existing_resp = await client.get(
+                    f"https://api.github.com/repos/{repo_name}/pulls",
+                    headers=headers,
+                    params={"head": f"{owner}:{fix_branch}", "state": "open"}
+                )
+                if existing_resp.status_code == 200:
+                    existing_prs = existing_resp.json()
+                    if existing_prs:
+                        pr_num = existing_prs[0]["number"]
+                        pr_url = existing_prs[0]["html_url"]
+                        await client.patch(
+                            f"https://api.github.com/repos/{repo_name}/pulls/{pr_num}",
+                            headers=headers,
+                            json={"title": pr_title, "body": pr_body}
+                        )
+                        return pr_url, pr_num
+
+            logger.error("Failed creating PR on %s (HTTP %d)", repo_name, pr_resp.status_code)
+            raise RuntimeError(f"Failed to create PR (HTTP {pr_resp.status_code})")
 
     async def list_available_repositories(self) -> List[Dict[str, Any]]:
         """

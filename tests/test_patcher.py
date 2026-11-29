@@ -82,3 +82,31 @@ async def test_llm_claude_provider_call():
         status = system_status()
         assert "Anthropic" in status["llm"]["value"]
         assert status["llm"]["state"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_llm_ollama_provider_call():
+    client = LLMClient()
+    with patch.object(settings, "LLM_PROVIDER", "ollama"), \
+         patch.object(settings, "OLLAMA_BASE_URL", "http://localhost:11434"), \
+         patch.object(settings, "LLM_MODEL", "qwen2.5-coder:7b"):
+
+        mock_response = {
+            "message": {"content": "Root Cause: Local Ollama fix.\n\n```diff\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-x\n+y\n```"},
+            "prompt_eval_count": 120,
+            "eval_count": 45,
+        }
+
+        with patch("httpx.AsyncClient.post") as mock_post:
+            mock_post.return_value.status_code = 200
+            mock_post.return_value.raise_for_status = lambda: None
+            mock_post.return_value.json = lambda: mock_response
+
+            result = await client.generate_fix("Diagnose this error")
+            assert result.root_cause == "Local Ollama fix."
+            assert "--- a/app.py" in result.patch_diff
+            assert result.tokens_used == 165
+
+        status = system_status()
+        assert "Ollama" in status["llm"]["value"]
+        assert status["llm"]["state"] == "ok"

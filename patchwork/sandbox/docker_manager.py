@@ -4,6 +4,7 @@ Spins up disposable, resource-constrained, isolated containers to run tests.
 """
 
 import os
+import shlex
 import shutil
 import tempfile
 import logging
@@ -125,12 +126,14 @@ class DockerSandboxManager:
         project_dir: str,
         test_command: str = "pytest -v",
         image: str = "patchwork-sandbox:3.11",
-        timeout_seconds: int = settings.SANDBOX_TIMEOUT_SECONDS
+        timeout_seconds: Optional[int] = None
     ) -> ContainerExecutionResult:
         """
         Runs tests inside a disposable container with strict CPU, RAM, and network boundaries.
         Always destroys container after execution.
         """
+        if timeout_seconds is None:
+            timeout_seconds = settings.SANDBOX_TIMEOUT_SECONDS
         if not self.is_available():
             raise RuntimeError("Docker daemon is not available.")
 
@@ -155,11 +158,15 @@ class DockerSandboxManager:
 
             logger.info(f"Spinning up ephemeral container ({actual_image}) for project: {abs_project_dir}")
 
-            # Script to run inside container: cd /workspace && pytest
-            cmd = f"sh -c 'cd /workspace && {test_command}'"
+            # Pass argument vector directly without invoking a shell (prevents command injection)
+            cmd = shlex.split(test_command)
 
-            # Set PYTHONPATH so the workspace root is importable
-            environment = {"PYTHONPATH": "/workspace"}
+            # Set PYTHONPATH so the workspace root is importable, and direct pytest cache to /tmp
+            environment = {
+                "PYTHONPATH": "/workspace",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTEST_ADDOPTS": "-o cache_dir=/tmp/pytest_cache",
+            }
 
             container = self._client.containers.create(
                 image=actual_image,
@@ -167,6 +174,12 @@ class DockerSandboxManager:
                 volumes=volumes,
                 working_dir="/workspace",
                 environment=environment,
+                user="65534:65534",
+                cap_drop=["ALL"],
+                security_opt=["no-new-privileges:true"],
+                pids_limit=64,
+                read_only=True,
+                tmpfs={"/tmp": "rw,noexec,nosuid,size=64m"},
                 mem_limit=mem_limit,
                 cpu_quota=cpu_quota,
                 cpu_period=cpu_period,
@@ -194,7 +207,7 @@ class DockerSandboxManager:
                 return ContainerExecutionResult(
                     success=False,
                     exit_code=-1,
-                    output="Test execution exceeded 2-minute safety timeout (Infinite Loop Prevention).",
+                    output=f"Test execution exceeded {timeout_seconds}-second safety timeout (Infinite Loop Prevention).",
                     timed_out=True,
                     error=str(wait_err)
                 )

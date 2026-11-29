@@ -15,7 +15,14 @@ from urllib.parse import urlencode
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
-from patchwork.auth import SESSION_COOKIE, set_reveal, verify_password
+from patchwork.auth import (
+    SESSION_COOKIE,
+    clear_auth_failures,
+    is_rate_limited,
+    record_auth_failure,
+    set_reveal,
+    verify_password,
+)
 from patchwork.config import settings
 from patchwork.dashboard.templating import render_page, status_meta
 from patchwork.database import (
@@ -277,7 +284,7 @@ async def actions_page(
         "in_progress": "In-progress workflow runs",
     }
 
-    clear_url = f"/actions?repo={active_repo}&status={active_status}" if active_repo else "/actions"
+    clear_url = "/actions?" + urlencode({"repo": active_repo, "status": active_status}) if active_repo else "/actions"
 
     return render_page(
         "actions.html",
@@ -325,10 +332,8 @@ async def add_repository_action(request: Request):
 
     clean_repo = f"{parts[0].strip()}/{parts[1].strip()}"
     await add_tracked_repository(clean_repo)
-    return RedirectResponse(
-        f"/actions?repo={clean_repo}&notice=Repository+{clean_repo}+tracked+successfully.&notice_type=info",
-        status_code=303,
-    )
+    query = urlencode({"repo": clean_repo, "notice": f"Repository {clean_repo} tracked successfully.", "notice_type": "info"})
+    return RedirectResponse(f"/actions?{query}", status_code=303)
 
 
 @router.post("/actions/repositories/sync", response_class=RedirectResponse)
@@ -343,11 +348,11 @@ async def sync_repositories_action(request: Request):
         )
 
     first_repo = available[0]["full_name"] if available else None
-    redirect_url = (
-        f"/actions?repo={first_repo}&notice=Synced+{len(available)}+accessible+repositories.&notice_type=info"
-        if first_repo
-        else "/actions?notice=No+accessible+repositories+found.&notice_type=danger"
-    )
+    if first_repo:
+        query = urlencode({"repo": first_repo, "notice": f"Synced {len(available)} accessible repositories.", "notice_type": "info"})
+        redirect_url = f"/actions?{query}"
+    else:
+        redirect_url = "/actions?notice=No+accessible+repositories+found.&notice_type=danger"
     return RedirectResponse(redirect_url, status_code=303)
 
 
@@ -375,10 +380,12 @@ async def trigger_run_healing_action(request: Request, run_id: int):
 
     # Enforce infinite loop guardrail
     if is_loop_branch(branch_name):
-        return RedirectResponse(
-            f"/actions?repo={repo_name}&notice=Cannot+remediate+AI-fix+branch+{branch_name}+to+prevent+loops.&notice_type=danger",
-            status_code=303,
-        )
+        query = urlencode({
+            "repo": repo_name,
+            "notice": f"Cannot remediate AI-fix branch {branch_name} to prevent loops.",
+            "notice_type": "danger",
+        })
+        return RedirectResponse(f"/actions?{query}", status_code=303)
 
     tracked = await get_tracked_repository(repo_name)
     installation_id = tracked.installation_id if tracked else None
@@ -659,8 +666,19 @@ async def reveal_secrets(request: Request):
     form = await request.form()
     password = str(form.get("password") or "")
     user = getattr(request.state, "user", None)
+    rate_key = f"reveal:{user.id if user else 'anon'}"
+
+    if is_rate_limited(rate_key):
+        return render_page(
+            "settings.html",
+            request,
+            active="settings",
+            status_code=429,
+            **_settings_context(request, reveal_error="Too many incorrect password attempts. Try again later."),
+        )
 
     if not user or not verify_password(password, user.password_hash):
+        record_auth_failure(rate_key)
         return render_page(
             "settings.html",
             request,
@@ -669,6 +687,7 @@ async def reveal_secrets(request: Request):
             **_settings_context(request, reveal_error="That password is not correct."),
         )
 
+    clear_auth_failures(rate_key)
     await set_reveal(request.cookies.get(SESSION_COOKIE), True)
     return RedirectResponse("/settings?revealed=1", status_code=303)
 

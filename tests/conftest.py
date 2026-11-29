@@ -26,6 +26,7 @@ os.environ["LLM_PROVIDER"] = "mock"
 os.environ["GITHUB_TOKEN"] = ""
 os.environ["GITHUB_APP_ID"] = ""
 os.environ["GITHUB_PRIVATE_KEY"] = ""
+os.environ["GITHUB_WEBHOOK_SECRET"] = "test_webhook_secret_for_pytest"
 os.environ["USE_DOCKER_SANDBOX"] = "false"
 # Tests create several accounts in one session.
 os.environ["ALLOW_REGISTRATION"] = "true"

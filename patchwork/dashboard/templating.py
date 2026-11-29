@@ -222,6 +222,8 @@ def system_status() -> Dict[str, Dict[str, str]]:
         llm_has_key = bool(settings.ANTHROPIC_API_KEY)
     elif provider == "openai":
         llm_has_key = bool(settings.OPENAI_API_KEY)
+    elif provider == "ollama":
+        llm_has_key = bool(getattr(settings, "OLLAMA_BASE_URL", "http://localhost:11434"))
     else:
         llm_has_key = False
     llm_ready = provider == "mock" or llm_has_key
@@ -243,6 +245,9 @@ def system_status() -> Dict[str, Dict[str, str]]:
     if provider == "mock":
         llm_value = "Mock provider"
         llm_detail = "Deterministic local patches; no model API is called."
+    elif provider == "ollama":
+        llm_value = f"Ollama · {settings.LLM_MODEL}"
+        llm_detail = f"Local model server at {getattr(settings, 'OLLAMA_BASE_URL', 'http://localhost:11434')}."
     elif llm_has_key:
         llm_value = f"{provider.title()} · {settings.LLM_MODEL}"
         llm_detail = "Model credentials are loaded."

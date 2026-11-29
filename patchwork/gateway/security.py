@@ -17,8 +17,8 @@ def verify_github_signature(
     Format: sha256=<hex_digest>
     """
     if not secret:
-        # If no secret configured in dev mode, allow pass-through
-        return True
+        # Fail closed when webhook secret is not configured
+        return False
 
     if not signature_header:
         return False

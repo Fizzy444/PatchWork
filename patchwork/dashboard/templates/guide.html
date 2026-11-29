@@ -115,7 +115,7 @@
       <ul>
         <li>A GitHub account with admin access to the repository you want to remediate.</li>
         <li>A repository that uses GitHub Actions (e.g. running <code>pytest</code>, <code>npm test</code>, etc.).</li>
-        <li>An AI API Key: Google Gemini (recommended: <code>gemini-2.5-flash</code>) or OpenAI.</li>
+        <li>An AI API Key: Google Gemini, Anthropic Claude, OpenAI, or a local Ollama server.</li>
         <li>A free Smee.io channel URL for receiving webhooks locally without exposing public ports.</li>
       </ul>
     </section>
@@ -327,7 +327,7 @@
           <strong>Provider:</strong> Select <strong>Google Gemini</strong>, <strong>Anthropic Claude</strong>, or <strong>OpenAI</strong>.
         </li>
         <li class="mb-2">
-          <strong>Model:</strong> Enter your preferred model, e.g. <code>gemini-2.5-flash</code>, <code>claude-3-5-sonnet-20241022</code>, or <code>gpt-4o</code>.
+          <strong>Model:</strong> Enter your preferred model, e.g. <code>qwen2.5-coder:7b</code> (Ollama), <code>claude-3-5-sonnet-20241022</code>, or <code>gpt-4o</code>.
         </li>
         <li class="mb-2">
           <strong>API Key:</strong> Paste the API key for your chosen provider (from Google AI Studio, Anthropic Console, or OpenAI Platform).

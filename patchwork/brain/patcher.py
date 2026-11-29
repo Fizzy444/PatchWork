@@ -162,13 +162,20 @@ def _find_match_index(lines: List[str], target_slice: List[str], expected_idx: i
         if window_stripped == target_stripped:
             return i
 
-    # 4. Semantic anchor match: match based on the key statement (e.g. return statement or assignment)
+    # 4. Semantic anchor match: match based on a distinctive key statement with corroborating context
     if target_stripped:
         anchor = target_stripped[-1]
-        for i, line in enumerate(lines):
-            if anchor in line:
+        if len(anchor) >= 12:
+            matches = [i for i, line in enumerate(lines) if anchor in line]
+            for i in matches:
                 start_cand = max(0, i - (slice_len - 1))
-                return start_cand
+                end_cand = min(total_len, start_cand + slice_len)
+                if len(target_stripped) == 1 and len(matches) == 1:
+                    return start_cand
+                # Require at least one additional context line to match in the window
+                window_text = "\n".join(lines[start_cand:end_cand])
+                if any(other in window_text for other in target_stripped[:-1]):
+                    return start_cand
 
     return None
 

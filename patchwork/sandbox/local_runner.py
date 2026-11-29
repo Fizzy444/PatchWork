@@ -30,11 +30,17 @@ def _execute_subprocess(
     cwd: str,
     timeout_seconds: int
 ) -> LocalExecutionResult:
-    """Executes test subprocess synchronously in a worker thread."""
+    """Executes test subprocess synchronously in a worker thread with a minimal secret-free environment."""
     try:
-        env = os.environ.copy()
-        existing_pythonpath = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = f"{cwd}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else cwd
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONPATH": cwd,
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        if sys.platform == "win32":
+            for win_var in ("SYSTEMROOT", "TEMP", "TMP", "USERPROFILE", "SystemDrive", "PATHEXT"):
+                if win_var in os.environ:
+                    env[win_var] = os.environ[win_var]
 
         proc = subprocess.run(
             cmd,
@@ -71,13 +77,15 @@ def _execute_subprocess(
 async def run_local_test(
     project_dir: str,
     test_command: str = "pytest -v",
-    timeout_seconds: int = settings.SANDBOX_TIMEOUT_SECONDS
+    timeout_seconds: Optional[int] = None
 ) -> LocalExecutionResult:
     """
     Executes tests locally using current python/venv interpreter within the project directory.
     Runs in a worker thread to ensure compatibility across all asyncio event loop implementations
     (including Windows SelectorEventLoop under Uvicorn reload mode).
     """
+    if timeout_seconds is None:
+        timeout_seconds = settings.SANDBOX_TIMEOUT_SECONDS
     cmd_parts = test_command.split()
     if cmd_parts and cmd_parts[0] == "pytest":
         venv_scripts = os.path.dirname(sys.executable)

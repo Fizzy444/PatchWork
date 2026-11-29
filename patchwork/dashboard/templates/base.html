@@ -11,7 +11,7 @@
   <link rel="icon" href="/static/favicon.ico?v=4" sizes="any">
   <link rel="apple-touch-icon" href="/static/apple-touch-icon.png?v=4">
   <link rel="mask-icon" href="/static/favicon.svg?v=4" color="#0969da">
-  <link rel="stylesheet" href="/static/css/app.css?v=2.1">
+  <link rel="stylesheet" href="/static/css/app.css?v=2.3">
   <script>
     (function () {
       try {
@@ -24,7 +24,7 @@
     })();
   </script>
 </head>
-<body>
+<body data-max-attempts="{{ settings.MAX_RETRY_ATTEMPTS }}">
   <header class="AppHeader">
     <div class="AppHeader-inner">
       <a class="AppHeader-logo" href="/" aria-label="Patchwork home">
@@ -106,7 +106,7 @@
     </div>
   </footer>
 
-  <script src="/static/js/app.js?v=2.2"></script>
+  <script src="/static/js/app.js?v=2.4"></script>
   {% block scripts %}{% endblock %}
 </body>
 </html>

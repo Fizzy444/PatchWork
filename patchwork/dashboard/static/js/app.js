@@ -7,6 +7,7 @@
   "use strict";
 
   var root = document.documentElement;
+  var MAX_ATTEMPTS = (document.body && document.body.getAttribute("data-max-attempts")) || "5";
   var SUN_PATH = "M8 12a4 4 0 1 1 0-8 4 4 0 0 1 0 8ZM8 0a.75.75 0 0 1 .75.75v1.5a.75.75 0 0 1-1.5 0V.75A.75.75 0 0 1 8 0Zm0 13a.75.75 0 0 1 .75.75v1.5a.75.75 0 0 1-1.5 0v-1.5A.75.75 0 0 1 8 13ZM2.343 2.343a.75.75 0 0 1 1.061 0l1.06 1.061a.751.751 0 0 1-.018 1.042.751.751 0 0 1-1.042.018l-1.06-1.06a.75.75 0 0 1 0-1.061Zm8.536 8.536a.75.75 0 0 1 1.06 0l1.06 1.06a.75.75 0 0 1-1.06 1.061l-1.06-1.06a.75.75 0 0 1 0-1.06ZM0 8a.75.75 0 0 1 .75-.75h1.5a.75.75 0 0 1 0 1.5H.75A.75.75 0 0 1 0 8Zm13 0a.75.75 0 0 1 .75-.75h1.5a.75.75 0 0 1 0 1.5h-1.5A.75.75 0 0 1 13 8ZM2.343 13.657a.75.75 0 0 1 0-1.061l1.061-1.06a.751.751 0 0 1 1.042.018.751.751 0 0 1 .018 1.042l-1.06 1.06a.75.75 0 0 1-1.061 0Zm8.536-8.536a.75.75 0 0 1 0-1.06l1.06-1.06a.75 75 0 1 1 1.061 1.06l-1.06 1.06a.75.75 0 0 1-1.06 0Z";
   var MOON_PATH = "M9.598 1.591a.749.749 0 0 1 .785-.175 7.001 7.001 0 1 1-8.967 8.967.75.75 0 0 1 .961-.96 5.5 5.5 0 0 0 7.046-7.046.75.75 0 0 1 .175-.786Z";
   var CHECK_PATH = "M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z";
@@ -273,8 +274,51 @@
     });
   }
 
+  function resetJobDetailForRerun() {
+    var diagBody = document.getElementById("diagnosis-body");
+    if (diagBody) {
+      diagBody.innerHTML = '<p class="text-muted" id="no-diag-msg">No diagnosis has been recorded for this run yet.</p>';
+    }
+
+    var patchHeading = document.getElementById("patch-heading");
+    if (patchHeading) {
+      patchHeading.textContent = "Patch";
+    }
+    var patchSection = document.getElementById("patch-section");
+    if (patchSection) {
+      var diffSummary = patchSection.querySelector(".diff-summary");
+      if (diffSummary) diffSummary.remove();
+      var diffView = patchSection.querySelector(".diff");
+      if (diffView) {
+        var emptyBox = document.createElement("div");
+        emptyBox.className = "blankslate blankslate--compact";
+        emptyBox.innerHTML = iconMarkup("M4.72 3.22a.75.75 0 0 1 1.06 1.06L2.06 8l3.72 3.72a.75.75 0 1 1-1.06 1.06L.47 8.53a.75.75 0 0 1 0-1.06l4.25-4.25Zm6.56 0a.75.75 0 1 0-1.06 1.06L13.94 8l-3.72 3.72a.75.75 0 1 0 1.06 1.06l4.25-4.25a.75.75 0 0 0 0-1.06l-4.25-4.25Z", 20) +
+          "<h2>No patch recorded</h2><p>The pipeline has not produced a diff for this run.</p>";
+        diffView.replaceWith(emptyBox);
+      }
+    }
+
+    var sidebarTarget = document.querySelector("[data-sidebar-target]");
+    if (sidebarTarget) sidebarTarget.textContent = "—";
+    var sidebarAttempts = document.querySelector("[data-sidebar-attempts]");
+    if (sidebarAttempts) sidebarAttempts.textContent = "0 / " + MAX_ATTEMPTS;
+    var sidebarDuration = document.querySelector("[data-sidebar-duration]");
+    if (sidebarDuration) sidebarDuration.textContent = "—";
+    var sidebarTokens = document.querySelector("[data-sidebar-tokens]");
+    if (sidebarTokens) sidebarTokens.textContent = "0";
+
+    var prActionBtn = document.getElementById("pr-action-btn");
+    if (prActionBtn) prActionBtn.remove();
+    var prSidebar = document.getElementById("pr-sidebar-card");
+    if (prSidebar) prSidebar.remove();
+  }
+
   function updateJobDetailUI(job) {
     if (!job || job.id !== currentJobId) return;
+
+    if (job.status === "queued" && !job.root_cause && !job.failing_file && !job.error_summary) {
+      resetJobDetailForRerun();
+    }
 
     var statusWrap = document.getElementById("job-status-badge-wrap");
     if (statusWrap) {
@@ -357,10 +401,22 @@
         actionsWrap.insertBefore(prLink, actionsWrap.lastElementChild);
       }
     }
-    // Sidebar attempts count
+    // Sidebar fields update
+    var sidebarTarget = document.querySelector("[data-sidebar-target]");
+    if (sidebarTarget && job.failing_file) {
+      sidebarTarget.textContent = job.failing_file + (job.failing_line ? ":" + job.failing_line : "");
+    }
+    var sidebarDuration = document.querySelector("[data-sidebar-duration]");
+    if (sidebarDuration && job.duration_seconds !== undefined && job.duration_seconds > 0) {
+      sidebarDuration.textContent = job.duration_seconds + "s";
+    }
+    var sidebarTokens = document.querySelector("[data-sidebar-tokens]");
+    if (sidebarTokens && job.tokens_used !== undefined) {
+      sidebarTokens.textContent = Number(job.tokens_used).toLocaleString();
+    }
     var sidebarCount = document.querySelector("[data-sidebar-attempts]");
     if (sidebarCount && job.attempts_count !== undefined) {
-      sidebarCount.textContent = job.attempts_count + " / 3";
+      sidebarCount.textContent = job.attempts_count + " / " + MAX_ATTEMPTS;
     }
   }
 
@@ -468,7 +524,7 @@
         countLabel.textContent = total + " recorded";
       }
       if (sidebarCount) {
-        sidebarCount.textContent = total + " / 3";
+        sidebarCount.textContent = total + " / " + MAX_ATTEMPTS;
       }
       syncAttemptsToggle();
     }
@@ -493,7 +549,7 @@
         countLabel.textContent = "0 recorded";
       }
       if (sidebarCount) {
-        sidebarCount.textContent = "0 / 3";
+        sidebarCount.textContent = "0 / " + MAX_ATTEMPTS;
       }
       syncAttemptsToggle();
     }
@@ -512,10 +568,11 @@
       btn.classList.add("is-loading");
       if (btnText) btnText.textContent = "Queuing re-run...";
 
-      // Clear console log and sandbox attempts immediately
+      // Clear console log, diagnosis, details, and sandbox attempts immediately
       if (consoleLogBody) {
         consoleLogBody.innerHTML = '<div class="console-empty text-muted text-small" id="console-empty">Re-run initiated. Waiting for events...</div>';
       }
+      resetJobDetailForRerun();
       handlePatchAttemptsCleared({ job_id: currentJobId });
       if (streamIndicator && streamText) {
         streamIndicator.classList.add("is-live");
@@ -605,11 +662,17 @@
     if (recentList) {
       var li = document.createElement("li");
       li.className = "fade-in-highlight";
-      li.setAttribute("data-recent-job-id", job.id);
-      li.innerHTML = '<a class="job-row" href="/jobs/' + job.id + '">' +
+      li.setAttribute("data-recent-job-id", String(job.id || ""));
+      var safeJobId = escapeHtml(job.id);
+      var safeRepo = escapeHtml(job.repo_name);
+      var safeRunId = escapeHtml(job.run_id);
+      var safeWorkflow = escapeHtml(job.workflow_name || "CI");
+      var safeBranch = escapeHtml(job.branch_name);
+      var safeSha = escapeHtml((job.commit_sha || "").substring(0, 7));
+      li.innerHTML = '<a class="job-row" href="/jobs/' + encodeURIComponent(job.id || "") + '">' +
         '<span data-status-icon>' + renderStatusIcon(job.status, 16) + '</span>' +
         '<div class="job-row-main">' +
-          '<div class="job-row-title"><strong>' + job.repo_name + '</strong> <span class="text-muted">Run #' + job.run_id + '</span></div>' +
+          '<div class="job-row-title"><strong>' + safeRepo + '</strong> <span class="text-muted">Run #' + safeRunId + '</span></div>' +
           '<div class="job-row-meta">Just now</div>' +
         '</div>' +
         '<span data-status-badge>' + renderStatusBadge(job.status) + '</span>' +
@@ -620,29 +683,38 @@
     // 2. Jobs list page update
     var jobsTableBody = document.getElementById("jobs-table-body");
     if (jobsTableBody) {
+      var safeJobIdRow = escapeHtml(job.id);
+      var safeRepoRow = escapeHtml(job.repo_name);
+      var safeRunIdRow = escapeHtml(job.run_id);
+      var safeWorkflowRow = escapeHtml(job.workflow_name || "CI");
+      var safeBranchRow = escapeHtml(job.branch_name);
+      var safeShaRow = escapeHtml((job.commit_sha || "").substring(0, 7));
+      var safeJobHref = "/jobs/" + encodeURIComponent(job.id || "");
+      var safeRunHref = "https://github.com/" + encodeURI(job.repo_name || "") + "/actions/runs/" + encodeURIComponent(job.run_id || "");
+
       var tr = document.createElement("tr");
       tr.className = "fade-in-highlight";
-      tr.setAttribute("data-job-row", job.id);
-      tr.setAttribute("data-job-status", job.status);
+      tr.setAttribute("data-job-row", String(job.id || ""));
+      tr.setAttribute("data-job-status", String(job.status || ""));
 
       tr.innerHTML = '<td data-field="status">' + renderStatusBadge(job.status) + '</td>' +
-        '<td><a class="table-primaryLink" href="/jobs/' + job.id + '">' + job.repo_name + '</a>' +
-          '<div class="table-secondary">' + (job.workflow_name || "CI") + '</div></td>' +
-        '<td><span class="branch-name">' + iconMarkup("M2 5.5a2.5 2.5 0 1 1 5 0v1a2.5 2.5 0 0 1-5 0v-1Z", 14) + ' ' + job.branch_name + '</span></td>' +
-        '<td><a class="table-runLink" href="https://github.com/' + job.repo_name + '/actions/runs/' + job.run_id + '" target="_blank" rel="noopener">#' + job.run_id + '</a>' +
-          '<div class="table-secondary">' + (job.commit_sha || "").substring(0, 7) + '</div></td>' +
+        '<td><a class="table-primaryLink" href="' + safeJobHref + '">' + safeRepoRow + '</a>' +
+          '<div class="table-secondary">' + safeWorkflowRow + '</div></td>' +
+        '<td><span class="branch-name">' + iconMarkup("M2 5.5a2.5 2.5 0 1 1 5 0v1a2.5 2.5 0 0 1-5 0v-1Z", 14) + ' ' + safeBranchRow + '</span></td>' +
+        '<td><a class="table-runLink" href="' + safeRunHref + '" target="_blank" rel="noopener">#' + safeRunIdRow + '</a>' +
+          '<div class="table-secondary">' + safeShaRow + '</div></td>' +
         '<td data-field="failure"><span class="text-muted">Not extracted yet</span></td>' +
-        '<td data-field="attempts"><span class="text-muted">0/3</span></td>' +
+        '<td data-field="attempts"><span class="text-muted">0/' + MAX_ATTEMPTS + '</span></td>' +
         '<td data-field="duration"><span class="text-muted">0s</span></td>' +
         '<td><span class="text-muted">just now</span></td>' +
         '<td class="text-right table-actions">' +
-          '<form method="post" action="/jobs/' + job.id + '/stop" class="d-inline" data-stop-row-form>' +
-            '<button type="submit" class="btn btn-sm btn-invisible text-danger p-1" title="Stop running job" data-stop-row="' + job.id + '">' +
+          '<form method="post" action="' + safeJobHref + '/stop" class="d-inline" data-stop-row-form>' +
+            '<button type="submit" class="btn btn-sm btn-invisible text-danger p-1" title="Stop running job" data-stop-row="' + safeJobIdRow + '">' +
               iconMarkup(STOP_PATH, 14) +
             '</button>' +
           '</form>' +
-          '<form method="post" action="/jobs/' + job.id + '/rerun" class="d-inline" data-rerun-row-form>' +
-            '<button type="submit" class="btn btn-sm btn-invisible p-1" title="Re-run remediation job" data-rerun-row="' + job.id + '" disabled>' +
+          '<form method="post" action="' + safeJobHref + '/rerun" class="d-inline" data-rerun-row-form>' +
+            '<button type="submit" class="btn btn-sm btn-invisible p-1" title="Re-run remediation job" data-rerun-row="' + safeJobIdRow + '" disabled>' +
               iconMarkup(SYNC_PATH, 14) +
             '</button>' +
           '</form>' +
@@ -699,13 +771,13 @@
       if (data.failing_file) {
         var failCell = row.querySelector('[data-field="failure"]');
         if (failCell) {
-          failCell.innerHTML = '<span class="table-file">' + data.failing_file + (data.failing_line ? ':' + data.failing_line : '') + '</span>';
+          failCell.innerHTML = '<span class="table-file">' + escapeHtml(data.failing_file) + (data.failing_line ? ':' + escapeHtml(data.failing_line) : '') + '</span>';
         }
       }
 
       if (data.attempts_count !== undefined) {
         var attCell = row.querySelector('[data-field="attempts"]');
-        if (attCell) attCell.innerHTML = '<span class="text-muted">' + data.attempts_count + '/3</span>';
+        if (attCell) attCell.innerHTML = '<span class="text-muted">' + escapeHtml(data.attempts_count) + '/' + MAX_ATTEMPTS + '</span>';
       }
 
       if (data.duration_seconds !== undefined) {

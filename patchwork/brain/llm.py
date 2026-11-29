@@ -39,6 +39,8 @@ class LLMClient:
             return await self._call_claude(prompt, system_prompt)
         elif provider == "openai" and (settings.OPENAI_API_KEY or os.getenv("OPENAI_API_KEY")):
             return await self._call_openai(prompt, system_prompt)
+        elif provider == "ollama":
+            return await self._call_ollama(prompt, system_prompt)
         else:
             logger.info("Using built-in Mock LLM engine for deterministic diagnosis & patching.")
             return self._call_mock(prompt)
@@ -46,7 +48,16 @@ class LLMClient:
     async def _call_gemini(self, prompt: str, system_prompt: str) -> LLMDiagnosisResult:
         """Calls Google Gemini REST API with automatic model fallback."""
         api_key = settings.GEMINI_API_KEY or os.getenv("GEMINI_API_KEY")
-        model = settings.LLM_MODEL or "gemini-2.5-flash"
+        model = (settings.LLM_MODEL or "").strip()
+        if not model:
+            raise RuntimeError("LLM_MODEL is not configured. Set a model name in Settings.")
+        gen_config: dict = {
+            "temperature": 0.2,
+            "maxOutputTokens": 8192,
+        }
+        if model.startswith("gemini-2.5"):
+            gen_config["thinkingConfig"] = {"thinkingBudget": 1024}
+
         payload = {
             "system_instruction": {
                 "parts": [{"text": system_prompt}]
@@ -56,23 +67,18 @@ class LLMClient:
                     "parts": [{"text": prompt}]
                 }
             ],
-            "generationConfig": {
-                "temperature": 0.2,
-                "maxOutputTokens": 2048,
-            }
+            "generationConfig": gen_config,
         }
 
         try:
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-                resp = await client.post(url, json=payload)
-                if resp.status_code != 200 and model != "gemini-2.5-flash":
-                    logger.warning(
-                        f"Gemini model '{model}' returned HTTP {resp.status_code}. Falling back to 'gemini-2.5-flash'..."
-                    )
-                    model = "gemini-2.5-flash"
-                    fallback_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-                    resp = await client.post(fallback_url, json=payload)
+            headers = {
+                "x-goog-api-key": str(api_key),
+                "Content-Type": "application/json",
+            }
+            timeout = httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                resp = await client.post(url, headers=headers, json=payload)
 
                 resp.raise_for_status()
                 data = resp.json()
@@ -81,7 +87,12 @@ class LLMClient:
                 if not candidates:
                     raise RuntimeError("No generation candidates returned from Gemini.")
 
-                text = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "")
+                parts = candidates[0].get("content", {}).get("parts", [])
+                text = "\n".join(
+                    p.get("text", "")
+                    for p in parts
+                    if isinstance(p, dict) and p.get("text") and not p.get("thought")
+                )
                 usage = data.get("usageMetadata", {})
                 tokens = usage.get("totalTokenCount", 350)
 
@@ -90,10 +101,8 @@ class LLMClient:
 
                 return LLMDiagnosisResult(root_cause=root_cause, patch_diff=diff, raw_response=text, tokens_used=tokens)
         except Exception as e:
-            logger.error(f"Gemini API call failed ({e}). Falling back to local diagnostic engine to prevent pipeline deadlock.")
-            mock_res = self._call_mock(prompt)
-            mock_res.root_cause = f"[Fallback: Gemini failed ({type(e).__name__})] {mock_res.root_cause}"
-            return mock_res
+            logger.error(f"Gemini API call failed ({type(e).__name__}: {e}).")
+            raise RuntimeError(f"Gemini API call failed ({type(e).__name__}): {e}") from e
 
     async def _call_openai(self, prompt: str, system_prompt: str) -> LLMDiagnosisResult:
         """Calls OpenAI Chat Completions API."""
@@ -128,10 +137,8 @@ class LLMClient:
 
                 return LLMDiagnosisResult(root_cause=root_cause, patch_diff=diff, raw_response=text, tokens_used=tokens)
         except Exception as e:
-            logger.error(f"OpenAI API call failed ({e}). Falling back to local diagnostic engine.")
-            mock_res = self._call_mock(prompt)
-            mock_res.root_cause = f"[Fallback: OpenAI failed ({type(e).__name__})] {mock_res.root_cause}"
-            return mock_res
+            logger.error(f"OpenAI API call failed ({type(e).__name__}: {e}).")
+            raise RuntimeError(f"OpenAI API call failed ({type(e).__name__}): {e}") from e
 
     async def _call_claude(self, prompt: str, system_prompt: str) -> LLMDiagnosisResult:
         """Calls Anthropic Claude Messages API."""
@@ -173,10 +180,47 @@ class LLMClient:
 
                 return LLMDiagnosisResult(root_cause=root_cause, patch_diff=diff, raw_response=text, tokens_used=tokens or 350)
         except Exception as e:
-            logger.error(f"Claude API call failed ({e}). Falling back to local diagnostic engine.")
-            mock_res = self._call_mock(prompt)
-            mock_res.root_cause = f"[Fallback: Claude failed ({type(e).__name__})] {mock_res.root_cause}"
-            return mock_res
+            logger.error(f"Claude API call failed ({type(e).__name__}: {e}).")
+            raise RuntimeError(f"Claude API call failed ({type(e).__name__}): {e}") from e
+
+    async def _call_ollama(self, prompt: str, system_prompt: str) -> LLMDiagnosisResult:
+        """Calls a local Ollama server via /api/chat."""
+        base_url = (getattr(settings, "OLLAMA_BASE_URL", "") or "http://localhost:11434").rstrip("/")
+        model = (settings.LLM_MODEL or "qwen2.5-coder:7b").strip()
+        url = f"{base_url}/api/chat"
+
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": prompt},
+            ],
+            "stream": False,
+            "options": {"temperature": 0.2},
+        }
+
+        try:
+            timeout = httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=10.0)
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                resp = await client.post(url, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+
+                text = (data.get("message") or {}).get("content", "")
+                tokens = int((data.get("prompt_eval_count") or 0) + (data.get("eval_count") or 0))
+
+                diff = extract_diff_from_llm_response(text)
+                root_cause = self._extract_root_cause(text)
+
+                return LLMDiagnosisResult(
+                    root_cause=root_cause,
+                    patch_diff=diff,
+                    raw_response=text,
+                    tokens_used=tokens,
+                )
+        except Exception as e:
+            logger.error(f"Ollama API call failed ({type(e).__name__}: {e}).")
+            raise RuntimeError(f"Ollama API call failed ({type(e).__name__}): {e}") from e
 
     def _call_mock(self, prompt: str) -> LLMDiagnosisResult:
         """
@@ -186,6 +230,8 @@ class LLMClient:
 
         # Target file extraction from prompt
         file_match = re.search(r"Target Failing File:\s*([^\s\n]+)", prompt)
+        if not file_match:
+            file_match = re.search(r"=== File:\s*([^\s\n(]+)", prompt)
         target_file = file_match.group(1) if file_match else "math_service.py"
 
         # Extract signature and line if present in prompt
